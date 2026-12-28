@@ -126,3 +126,9 @@ campus-sports-system/
 ```
 
 更详细的架构划分、关键假设、业务规则及统一建模语言（UML）图示请参阅 [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md)。
+
+## SQLite 建表 SQL
+
+`sql/schema.sql` 包含与 `backend/database.py` 中 `SCHEMA_SQL` 对应的建表和索引语句，可供查看或初始化空的 SQLite 数据库。应用仍由 `database.py` 初始化；修改架构时应同步两处，`tests/test_schema_sql.py` 会检查一致性。
+
+演示数据由 `backend/seed.py` 生成；运行时数据库和缓存不纳入仓库。
