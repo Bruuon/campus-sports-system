@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>校园体育赛事管理系统 · 羽毛球赛务中心</title>
+  <link rel="stylesheet" href="/static/styles/main.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#home" class="brand" data-nav="home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <rect width="28" height="28" rx="6" fill="#0D281F"/>
+            <path d="M5 19.5H23M14 5.5V22.5M7 8.5L21 8.5" stroke="#C8F135" stroke-width="1.4" stroke-opacity="0.45"/>
+            <path d="M9.5 18.5L18.5 9.5M18.5 9.5L13.5 9.5M18.5 9.5L18.5 14.5" stroke="#C8F135" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <strong>校园羽球赛务</strong>
+          <small>Campus Badminton Hub</small>
+        </span>
+      </a>
+
+      <nav class="main-nav" aria-label="主导航">
+        <a href="#home" class="nav-link" data-nav="home">首页</a>
+        <a href="#tournaments" class="nav-link" data-nav="tournaments">赛事与报名</a>
+        <a href="#bracket" class="nav-link" data-nav="bracket">对阵图</a>
+        <a href="#scheduling" class="nav-link" data-nav="scheduling">场地与裁判</a>
+        <a href="#disputes" class="nav-link" data-nav="disputes">
+          争议与申诉
+          <span id="nav-alert-badge" class="nav-badge hidden">0</span>
+        </a>
+      </nav>
+
+      <div class="account-bar">
+        <button id="identity-trigger" class="identity-btn" type="button">
+          <span id="identity-role-pill" class="role-pill role-spectator">观众模式</span>
+          <span id="identity-name" class="identity-name">公开浏览</span>
+          <span class="chevron" aria-hidden="true">▾</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="app-root" class="app-root">
+    <div class="loading-shell">正在加载赛务数据…</div>
+  </main>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Identity Switch / Login Modal -->
+  <div id="login-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="login-modal-title">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <h2 id="login-modal-title">切换身份 / 账号登录</h2>
+          <p class="muted">系统后端按登录会话严格校验角色权限；本地演示账号默认密码均为 <code>demo123</code>。</p>
+        </div>
+        <button id="close-login-modal" class="icon-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="quick-roles-section">
+          <div class="section-mini-title">一键登录本地演示身份</div>
+          <div id="quick-accounts-grid" class="quick-accounts-grid"></div>
+        </div>
+
+        <hr class="divider" />
+
+        <form id="manual-login-form" class="inline-login-form">
+          <div class="section-mini-title">手动账号密码登录</div>
+          <div class="form-row-3">
+            <label class="field">
+              <span>账号</span>
+              <input type="text" name="username" placeholder="如 org001 / ref001 / stu01" required />
+            </label>
+            <label class="field">
+              <span>密码</span>
+              <input type="password" name="password" value="demo123" required />
+            </label>
+            <div class="field field-align-end">
+              <button type="submit" class="btn btn-primary">登录</button>
+            </div>
+          </div>
+        </form>
+
+        <div class="modal-footer-actions">
+          <button id="switch-spectator-btn" type="button" class="btn btn-ghost">退出登录，切换为观众模式（只读）</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Match Detail Side Drawer -->
+  <div id="match-drawer-backdrop" class="drawer-backdrop hidden">
+    <aside id="match-drawer" class="match-drawer" role="dialog" aria-modal="true" aria-label="比赛详情与操作"></aside>
+  </div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
