@@ -154,6 +154,10 @@ CREATE INDEX IF NOT EXISTS idx_teams_tournament ON teams(tournament_id);
 CREATE INDEX IF NOT EXISTS idx_team_members_lookup ON team_members(tournament_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_matches_tournament ON matches(tournament_id, round_number, match_order);
 CREATE INDEX IF NOT EXISTS idx_matches_schedule ON matches(scheduled_start);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_submission_per_side
+    ON score_submissions(match_id, submitted_side) WHERE is_active = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_open_appeal_per_match
+    ON appeals(match_id) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS idx_submissions_match ON score_submissions(match_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_appeals_match ON appeals(match_id, status);
 CREATE INDEX IF NOT EXISTS idx_audit_match ON audit_logs(match_id, created_at);
@@ -172,9 +176,11 @@ class Database:
         return conn
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         conn = self.connect()
         try:
+            # Acquire the SQLite write lock before reading the state used to authorize a change.
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
             conn.commit()
         except Exception:

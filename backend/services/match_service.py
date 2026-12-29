@@ -62,7 +62,7 @@ class MatchService:
         raise DomainError("比赛场次不存在。", status_code=404, code="NOT_FOUND")
 
     def start_match(self, match_id: int, actor_user: dict) -> dict:
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
             if actor_user["role"] == "referee" and m["referee_id"] and m["referee_id"] != actor_user["id"]:
                 raise DomainError("该场次已指派给其他裁判，您无权开赛操作。", status_code=403, code="FORBIDDEN")
@@ -99,7 +99,7 @@ class MatchService:
         if actor_user["role"] != "athlete":
             raise DomainError("比分提报入口仅供本场参赛选手使用；裁判裁决请使用裁决入口。", status_code=403, code="FORBIDDEN")
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
             t = conn.execute("SELECT * FROM tournaments WHERE id = ?", (m["tournament_id"],)).fetchone()
             if m["status"] not in (
@@ -250,7 +250,7 @@ class MatchService:
         if not ruling_note.strip():
             raise DomainError("裁决比分争议必须填写核实与裁决说明。")
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
             if actor_user["role"] == "referee" and m["referee_id"] and m["referee_id"] != actor_user["id"]:
                 raise DomainError("该场次已指派给其他裁判，请由当值裁判或组织者裁决。", status_code=403, code="FORBIDDEN")
@@ -306,7 +306,7 @@ class MatchService:
         if not reason.strip():
             raise DomainError("请填写弃权原因（如伤病退赛、迟到超限等）。")
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
             if m["status"] not in (
                 MatchStatus.SCHEDULED.value,

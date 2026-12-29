@@ -93,7 +93,7 @@ class TournamentService:
             raise DomainError("签位上限目前支持 4、8 或 16。")
 
         colleges_csv = ",".join(c.strip() for c in (allowed_colleges or []) if c.strip())
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             cur = conn.execute(
                 """
                 INSERT INTO tournaments (
@@ -232,7 +232,7 @@ class TournamentService:
             }
 
     def run_draw(self, tournament_id: int, actor_user_id: int, random_seed: int | None = None) -> dict:
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             t_row = conn.execute("SELECT * FROM tournaments WHERE id = ?", (tournament_id,)).fetchone()
             if not t_row:
                 raise DomainError("赛事不存在。", status_code=404, code="NOT_FOUND")
