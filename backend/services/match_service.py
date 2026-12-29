@@ -67,8 +67,7 @@ class MatchService:
     def start_match(self, match_id: int, actor_user: dict) -> dict:
         with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
-            if actor_user["role"] == "referee" and m["referee_id"] and m["referee_id"] != actor_user["id"]:
-                raise DomainError("该场次已指派给其他裁判，您无权开赛操作。", status_code=403, code="FORBIDDEN")
+            self._check_referee(m, actor_user)
             if actor_user["role"] not in ("organizer", "referee"):
                 raise DomainError("只有裁判或组织者可以将比赛标记为进行中。", status_code=403, code="FORBIDDEN")
             if not m["side_a_team_id"] or not m["side_b_team_id"]:
@@ -258,8 +257,7 @@ class MatchService:
 
         with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
-            if actor_user["role"] == "referee" and m["referee_id"] and m["referee_id"] != actor_user["id"]:
-                raise DomainError("该场次已指派给其他裁判，请由当值裁判或组织者裁决。", status_code=403, code="FORBIDDEN")
+            self._check_referee(m, actor_user)
             if m["status"] != MatchStatus.DISPUTED.value:
                 raise DomainError("只有处于「争议中」的场次才能执行争议裁决。", code="INVALID_STATE")
 
@@ -334,6 +332,7 @@ class MatchService:
                     raise DomainError("参赛选手只能为己方申报弃权，不能替对手弃权。", status_code=403, code="FORBIDDEN")
                 actual_forfeit_side = my_side
             elif actor_user["role"] in ("referee", "organizer"):
+                self._check_referee(m, actor_user)
                 if forfeiting_side not in ("side_a", "side_b"):
                     raise DomainError("裁判或组织者登记弃权时，必须明确指定弃权方（side_a 或 side_b）。")
                 actual_forfeit_side = forfeiting_side
@@ -371,6 +370,11 @@ class MatchService:
                 detail={"forfeiting_side": actual_forfeit_side, "winner_team_id": winner_id, "reason": reason.strip()},
             )
         return self.get_match_detail(match_id)
+
+    @staticmethod
+    def _check_referee(match: sqlite3.Row, user: dict) -> None:
+        if user["role"] == "referee" and match["referee_id"] not in (None, user["id"]):
+            raise DomainError("本场已指派其他裁判，请由当值裁判或组织者操作。", status_code=403, code="FORBIDDEN")
 
     @staticmethod
     def _load_match(conn: sqlite3.Connection, match_id: int) -> sqlite3.Row:

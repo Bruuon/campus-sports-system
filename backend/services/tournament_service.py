@@ -95,6 +95,8 @@ class TournamentService:
             raise DomainError("签位上限目前支持 4、8 或 16。")
 
         deadline = default_deadline() if registration_deadline is None else normalize_deadline(registration_deadline)
+        if registration_closed(deadline):
+            raise DomainError("报名截止时间须晚于当前北京时间。", code="INVALID_REGISTRATION_DEADLINE")
         colleges_csv = ",".join(c.strip() for c in (allowed_colleges or []) if c.strip())
         with self.db.transaction(write=True) as conn:
             cur = conn.execute(

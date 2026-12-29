@@ -36,6 +36,10 @@ def test_deadline_uses_beijing_time_and_closes_at_cutoff(monkeypatch):
 
 def test_deadline_blocks_entries_and_acceptance_but_allows_withdrawal(registrations):
     service, tournaments, users = registrations
+    with pytest.raises(DomainError) as err:
+        tournaments.create_tournament(users["org001"], name="截止时间无效", registration_deadline="2000-01-01 00:00")
+    assert err.value.code == "INVALID_REGISTRATION_DEADLINE"
+
     singles = service.register_singles(2, users["stu06"])
     invite = service.create_doubles_team(3, users["stu01"], users["stu05"], "晨羽")
     with service.db.transaction(write=True) as conn:

@@ -275,6 +275,12 @@ def test_forfeit_and_both_appeal_branches_and_champion_path(tmp_path: Path):
 
     # 2. Forfeit on QF3: Side B athlete forfeits -> Side A advances to SF2 side_a -> SF2 becomes scheduled
     qf3 = by_code["QF3"]
+    wrong_ref = client.post(
+        f"/api/matches/{qf3['id']}/forfeit",
+        json={"forfeiting_side": "side_b", "reason": "非当值裁判登记"},
+        headers=ref1,
+    )
+    assert wrong_ref.status_code == 403
     qf3_side_b_user = qf3["side_b_team"]["members"][0]["username"]
     r_forf = client.post(
         f"/api/matches/{qf3['id']}/forfeit",
