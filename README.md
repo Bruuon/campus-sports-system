@@ -129,6 +129,8 @@ campus-sports-system/
 
 ## SQLite 建表 SQL
 
-`sql/schema.sql` 包含与 `backend/database.py` 中 `SCHEMA_SQL` 对应的建表和索引语句，可供查看或初始化空的 SQLite 数据库。应用仍由 `database.py` 初始化；修改架构时应同步两处，`tests/test_schema_sql.py` 会检查一致性。
+`sql/schema.sql` 包含与 `backend/database.py` 中 `SCHEMA_SQL` 对应的建表和索引语句，可供查看或初始化空的 SQLite 数据库。应用由 `database.py` 初始化结构，`tests/test_schema_sql.py` 检查两处定义的一致性。
+
+每场比赛每方可有一份有效比分，每场可有一条待审申诉。初始化时若检测到重复记录，系统会列出场次 ID 并暂停启动。请先备份数据库，依据提报记录与审计日志复核冲突场次，确认有效比分、晋级名单及待审申诉后重新启动。
 
 演示数据由 `backend/seed.py` 生成；运行时数据库和缓存不纳入仓库。
