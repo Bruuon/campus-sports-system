@@ -54,7 +54,9 @@ class MatchStateMachine:
             )
 
     @classmethod
-    def is_started_or_beyond(cls, status: MatchStatus | str) -> bool:
+    def is_started_or_beyond(cls, status: MatchStatus | str | None) -> bool:
+        if status is None:
+            return False
         st = MatchStatus(status)
         return st in {
             MatchStatus.IN_PROGRESS,

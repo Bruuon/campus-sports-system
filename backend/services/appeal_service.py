@@ -55,7 +55,7 @@ class AppealService:
             appeals = conn.execute(
                 """
                 SELECT a.*, t.name AS tournament_name, t.scoring_format,
-                       m.match_code, m.round_name, m.status AS match_status,
+                       m.match_code, m.round_name, m.status AS match_status, m.result_type,
                        m.side_a_team_id, ta.name AS side_a_name,
                        m.side_b_team_id, tb.name AS side_b_name,
                        m.official_score_a, m.official_score_b, m.official_game_scores,
@@ -80,7 +80,10 @@ class AppealService:
             appeal_items = []
             for a in appeals:
                 item = dict(a)
-                item["next_round_started"] = bool(item["next_round_started"])
+                item["next_round_started"] = (
+                    MatchStateMachine.is_started_or_beyond(a["next_match_status"])
+                    if a["status"] == AppealStatus.OPEN.value else bool(a["next_round_started"])
+                )
                 appeal_items.append(item)
 
             audits = conn.execute(
@@ -102,6 +105,30 @@ class AppealService:
                 "audit_logs": [dict(a) for a in audits],
             }
 
+    @staticmethod
+    def _load_match(conn: sqlite3.Connection, match_id: int) -> sqlite3.Row:
+        match = conn.execute(
+            """
+            SELECT m.*, t.scoring_format, nm.match_code AS next_match_code, nm.status AS next_match_status
+            FROM matches m
+            JOIN tournaments t ON t.id = m.tournament_id
+            LEFT JOIN matches nm ON nm.id = m.next_match_id
+            WHERE m.id = ?
+            """,
+            (match_id,),
+        ).fetchone()
+        if not match:
+            raise DomainError("比赛场次不存在。", status_code=404, code="NOT_FOUND")
+        return match
+
+    @staticmethod
+    def _require_played_result(match: sqlite3.Row) -> None:
+        if match["result_type"] == ResultType.BYE.value:
+            raise DomainError("轮空场次自动晋级，无法提出比分申诉。", code="BYE_NOT_APPEALABLE")
+        teams = (match["side_a_team_id"], match["side_b_team_id"])
+        if None in teams or match["winner_team_id"] not in teams:
+            raise DomainError("场次缺少有效赛果。", status_code=409, code="INVALID_RESULT")
+
     def file_appeal(
         self,
         match_id: int,
@@ -116,35 +143,20 @@ class AppealService:
         if not reason.strip():
             raise DomainError("请填写具体的申诉理由与争议点。")
 
-        with self.db.transaction() as conn:
-            m = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
-            if not m:
-                raise DomainError("比赛场次不存在。", status_code=404, code="NOT_FOUND")
+        with self.db.transaction(write=True) as conn:
+            m = self._load_match(conn, match_id)
+            if m["status"] == MatchStatus.APPEALED.value:
+                raise DomainError("该场次已有待复核的申诉。", status_code=409, code="DUPLICATE_APPEAL")
             if m["status"] != MatchStatus.COMPLETED.value:
                 raise DomainError("只有已结束的场次才可以提起申诉；未结束场次的比分分歧会直接进入争议流程。")
+            self._require_played_result(m)
 
             side = MatchService._resolve_athlete_side(conn, m, actor_user["id"])
             if not side:
                 raise DomainError("您不是本场比赛的参赛选手，无权提起申诉。", status_code=403, code="FORBIDDEN")
             filed_team_id = m["side_a_team_id"] if side == "side_a" else m["side_b_team_id"]
 
-            open_appeal = conn.execute(
-                "SELECT id FROM appeals WHERE match_id = ? AND status = 'open'",
-                (match_id,),
-            ).fetchone()
-            if open_appeal:
-                raise DomainError("该场次已有一条待复核的申诉，请勿重复提交。", status_code=409)
-
-            next_started = False
-            next_match_code = None
-            if m["next_match_id"]:
-                nm = conn.execute(
-                    "SELECT match_code, status FROM matches WHERE id = ?",
-                    (m["next_match_id"],),
-                ).fetchone()
-                if nm:
-                    next_match_code = nm["match_code"]
-                    next_started = MatchStateMachine.is_started_or_beyond(nm["status"])
+            next_started = MatchStateMachine.is_started_or_beyond(m["next_match_status"])
 
             requested_winner_id = None
             if requested_score_a is not None and requested_score_b is not None and requested_score_a != requested_score_b:
@@ -178,9 +190,9 @@ class AppealService:
             )
             appeal_id = cur.lastrowid
             escalation_note = (
-                f"下一轮 {next_match_code} 已开赛，转交组织者专项裁决"
+                f"下一轮 {m['next_match_code']} 已开赛，转交组织者专项裁决"
                 if next_started
-                else "下一轮尚未开赛，可由裁判或组织者复核改判"
+                else "可由裁判或组织者复核改判"
             )
             log_audit(
                 conn,
@@ -211,73 +223,74 @@ class AppealService:
     ) -> dict:
         if actor_user["role"] not in ("referee", "organizer"):
             raise DomainError("只有裁判或组织者可以复核申诉。", status_code=403, code="FORBIDDEN")
-        if not resolution_note.strip():
+        resolution_note = resolution_note.strip()
+        if not resolution_note:
             raise DomainError("请填写复核裁决说明。")
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             appeal = conn.execute("SELECT * FROM appeals WHERE id = ?", (appeal_id,)).fetchone()
             if not appeal:
                 raise DomainError("申诉记录不存在。", status_code=404, code="NOT_FOUND")
             if appeal["status"] != AppealStatus.OPEN.value:
-                raise DomainError("该申诉已完成处理，不能重复裁决。")
+                raise DomainError("该申诉已完成处理。", status_code=409, code="APPEAL_CLOSED")
 
-            m = conn.execute("SELECT * FROM matches WHERE id = ?", (appeal["match_id"],)).fetchone()
-            t = conn.execute("SELECT * FROM tournaments WHERE id = ?", (appeal["tournament_id"],)).fetchone()
-
-            # Re-verify live next-round status at resolution time (even safer than relying only on filing time!)
-            live_next_started = bool(appeal["next_round_started"])
-            if m["next_match_id"]:
-                nm = conn.execute("SELECT status FROM matches WHERE id = ?", (m["next_match_id"],)).fetchone()
-                if nm and MatchStateMachine.is_started_or_beyond(nm["status"]):
-                    live_next_started = True
-                    conn.execute("UPDATE appeals SET next_round_started = 1 WHERE id = ?", (appeal_id,))
-
-            if live_next_started and actor_user["role"] != "organizer":
+            m = self._load_match(conn, appeal["match_id"])
+            if m["status"] != MatchStatus.APPEALED.value:
+                raise DomainError("本场比赛的原申诉已失效。", status_code=409, code="STALE_APPEAL")
+            MatchStateMachine.ensure_transition(m["status"], MatchStatus.COMPLETED)
+            next_started = MatchStateMachine.is_started_or_beyond(m["next_match_status"])
+            special = decision in ("record_ruling", "void_and_reset_next")
+            if (next_started or special) and actor_user["role"] != "organizer":
                 raise DomainError(
-                    "下一轮比赛已经开赛，不能由裁判直接改判名单；已升级为必须由「组织者」专项裁决并保留修改记录。",
+                    "该申诉处理方式需要组织者专项裁决。",
                     status_code=403,
                     code="ORGANIZER_REQUIRED",
                 )
+            if not next_started and special:
+                raise DomainError("专项裁决仅适用于下一轮已开赛的场次。", status_code=409, code="NO_STARTED_ROUND")
 
             old_winner = m["winner_team_id"]
-            old_score = f"{m['official_score_a']}:{m['official_score_b']}"
+            old_score = (
+                "W/O" if m["result_type"] == ResultType.FORFEIT.value
+                else f"{m['official_score_a']}:{m['official_score_b']}"
+            )
+            detail = {"appeal_id": appeal_id, "next_round_started": next_started}
 
-            if decision == "reject":
-                MatchStateMachine.ensure_transition(m["status"], MatchStatus.COMPLETED)
+            if decision in ("reject", "record_ruling"):
+                note = m["result_note"]
+                if decision == "reject":
+                    status = AppealStatus.REJECTED
+                    action = "appeal_rejected"
+                    summary = f"驳回申诉（{m['match_code']}），维持原判 {old_score}：{resolution_note}"
+                else:
+                    status = AppealStatus.ORGANIZER_RULING
+                    action = "appeal_organizer_ruling"
+                    note = f"{note}｜组织者专项裁决：{resolution_note}".strip("｜")
+                    summary = f"组织者专项裁决（{m['match_code']}），维持原赛果并记入档案：{resolution_note}"
                 conn.execute(
-                    "UPDATE matches SET status = ?, updated_at = datetime('now') WHERE id = ?",
-                    (MatchStatus.COMPLETED.value, m["id"]),
-                )
-                conn.execute(
-                    """
-                    UPDATE appeals
-                    SET status = ?, resolution_note = ?, resolved_by_user_id = ?, resolved_at = datetime('now')
-                    WHERE id = ?
-                    """,
-                    (AppealStatus.REJECTED.value, resolution_note.strip(), actor_user["id"], appeal_id),
-                )
-                log_audit(
-                    conn,
-                    tournament_id=m["tournament_id"],
-                    match_id=m["id"],
-                    actor_user_id=actor_user["id"],
-                    action_type="appeal_rejected",
-                    summary=f"驳回申诉（{m['match_code']}），维持原判 {old_score}：{resolution_note.strip()}",
-                    detail={"appeal_id": appeal_id},
+                    "UPDATE matches SET status = ?, result_note = ?, updated_at = datetime('now') WHERE id = ?",
+                    (MatchStatus.COMPLETED.value, note, m["id"]),
                 )
 
-            elif decision == "uphold":
-                if live_next_started:
+            elif decision in ("uphold", "void_and_reset_next"):
+                self._require_played_result(m)
+                parsed = BadmintonScoreValidator.validate_submission(
+                    m["scoring_format"], revised_score_a, revised_score_b, revised_game_scores
+                )
+                new_winner = m["side_a_team_id"] if parsed.winner_side == "side_a" else m["side_b_team_id"]
+                reset = decision == "void_and_reset_next"
+                if reset and new_winner == old_winner:
+                    raise DomainError("胜方未变，请选择仅更正比分。", status_code=409, code="WINNER_UNCHANGED")
+                if next_started and new_winner != old_winner and not reset:
                     raise DomainError(
-                        "下一轮已经开赛，直接改判选项不可用；请组织者选择「组织者裁决（保留已开赛格局并记录更正）」或「组织者重置下一轮并改判」。",
+                        "下一轮已经开赛，变更胜方需由组织者选择改判并重置后续场次。",
                         status_code=409,
                         code="NEXT_ROUND_STARTED",
                     )
-                parsed = BadmintonScoreValidator.validate_submission(
-                    t["scoring_format"], revised_score_a, revised_score_b, revised_game_scores
-                )
-                new_winner = m["side_a_team_id"] if parsed.winner_side == "side_a" else m["side_b_team_id"]
-                MatchStateMachine.ensure_transition(m["status"], MatchStatus.COMPLETED)
+
+                status = AppealStatus.UPHELD
+                action = "appeal_organizer_reset" if reset else "appeal_upheld"
+                ruling = "组织者改判并重置后续场次" if reset else "申诉复核改判"
                 conn.execute(
                     """
                     UPDATE matches
@@ -293,121 +306,47 @@ class AppealService:
                         parsed.game_scores,
                         new_winner,
                         ResultType.ADJUDICATED.value,
-                        f"申诉复核改判：{resolution_note.strip()}",
+                        f"{ruling}：{resolution_note}",
                         m["id"],
                     ),
                 )
-                # Update next round slot or champion cleanly because next round hasn't started
-                advance_winner_to_next_match(conn, m, new_winner)
-                conn.execute(
-                    """
-                    UPDATE appeals
-                    SET status = ?, resolution_note = ?, resolved_by_user_id = ?, resolved_at = datetime('now')
-                    WHERE id = ?
-                    """,
-                    (AppealStatus.UPHELD.value, resolution_note.strip(), actor_user["id"], appeal_id),
-                )
-                log_audit(
-                    conn,
-                    tournament_id=m["tournament_id"],
-                    match_id=m["id"],
-                    actor_user_id=actor_user["id"],
-                    action_type="appeal_upheld",
-                    summary=(
-                        f"申诉成立并更正成绩（{m['match_code']}）：{old_score} → {parsed.score_a}:{parsed.score_b}，"
-                        + ("下一轮晋级名单已同步更正" if new_winner != old_winner else "晋级方不变")
-                    ),
-                    detail={
-                        "appeal_id": appeal_id,
-                        "old_winner": old_winner,
-                        "new_winner": new_winner,
-                        "old_score": old_score,
-                        "new_score": f"{parsed.score_a}:{parsed.score_b}",
-                    },
-                )
 
-            elif decision == "record_ruling":
-                if actor_user["role"] != "organizer":
-                    raise DomainError("该裁决项仅限组织者操作。", status_code=403, code="FORBIDDEN")
-                MatchStateMachine.ensure_transition(m["status"], MatchStatus.COMPLETED)
-                appended_note = f"{m['result_note']}｜组织者专项裁决：{resolution_note.strip()}".strip("｜")
-                conn.execute(
-                    "UPDATE matches SET status = ?, result_note = ?, updated_at = datetime('now') WHERE id = ?",
-                    (MatchStatus.COMPLETED.value, appended_note, m["id"]),
+                new_score = f"{parsed.score_a}:{parsed.score_b}"
+                detail.update(
+                    old_winner=old_winner, new_winner=new_winner,
+                    old_score=old_score, new_score=new_score,
+                    old_game_scores=m["official_game_scores"], new_game_scores=parsed.game_scores,
                 )
-                conn.execute(
-                    """
-                    UPDATE appeals
-                    SET status = ?, resolution_note = ?, resolved_by_user_id = ?, resolved_at = datetime('now')
-                    WHERE id = ?
-                    """,
-                    (AppealStatus.ORGANIZER_RULING.value, resolution_note.strip(), actor_user["id"], appeal_id),
-                )
-                log_audit(
-                    conn,
-                    tournament_id=m["tournament_id"],
-                    match_id=m["id"],
-                    actor_user_id=actor_user["id"],
-                    action_type="appeal_organizer_ruling",
-                    summary=f"组织者专项裁决（{m['match_code']}，下一轮已开赛）：维持已开赛对阵并记入档案 — {resolution_note.strip()}",
-                    detail={"appeal_id": appeal_id, "next_round_started": True},
-                )
-
-            elif decision == "void_and_reset_next":
-                if actor_user["role"] != "organizer":
-                    raise DomainError("重置已开赛下一轮仅限组织者执行。", status_code=403, code="FORBIDDEN")
-                parsed = BadmintonScoreValidator.validate_submission(
-                    t["scoring_format"], revised_score_a, revised_score_b, revised_game_scores
-                )
-                new_winner = m["side_a_team_id"] if parsed.winner_side == "side_a" else m["side_b_team_id"]
-                MatchStateMachine.ensure_transition(m["status"], MatchStatus.COMPLETED)
-                conn.execute(
-                    """
-                    UPDATE matches
-                    SET status = ?, official_score_a = ?, official_score_b = ?,
-                        official_game_scores = ?, winner_team_id = ?,
-                        result_type = ?, result_note = ?, updated_at = datetime('now')
-                    WHERE id = ?
-                    """,
-                    (
-                        MatchStatus.COMPLETED.value,
-                        parsed.score_a,
-                        parsed.score_b,
-                        parsed.game_scores,
-                        new_winner,
-                        ResultType.ADJUDICATED.value,
-                        f"组织者裁决改判并重置受影响后续场次：{resolution_note.strip()}",
-                        m["id"],
-                    ),
-                )
-                reset_codes = self._reset_downstream_chain(conn, m["next_match_id"], m["next_slot"], new_winner, m["tournament_id"])
-                conn.execute(
-                    """
-                    UPDATE appeals
-                    SET status = ?, resolution_note = ?, resolved_by_user_id = ?, resolved_at = datetime('now')
-                    WHERE id = ?
-                    """,
-                    (AppealStatus.UPHELD.value, resolution_note.strip(), actor_user["id"], appeal_id),
-                )
-                log_audit(
-                    conn,
-                    tournament_id=m["tournament_id"],
-                    match_id=m["id"],
-                    actor_user_id=actor_user["id"],
-                    action_type="appeal_organizer_reset",
-                    summary=(
-                        f"组织者裁决改判（{m['match_code']}）：{old_score} → {parsed.score_a}:{parsed.score_b}，"
-                        f"并重置受影响后续场次（{', '.join(reset_codes) or '无'}）"
-                    ),
-                    detail={
-                        "appeal_id": appeal_id,
-                        "old_winner": old_winner,
-                        "new_winner": new_winner,
-                        "reset_matches": reset_codes,
-                    },
-                )
+                if reset:
+                    reset_codes = self._reset_downstream_chain(conn, m, new_winner, actor_user["id"], appeal_id)
+                    detail["reset_matches"] = reset_codes
+                    effect = f"已重置 {', '.join(reset_codes)}"
+                elif new_winner != old_winner:
+                    advance_winner_to_next_match(conn, m, new_winner)
+                    effect = "已同步更正下一轮席位" if m["next_match_id"] else "已更新冠军"
+                else:
+                    effect = "胜方不变"
+                summary = f"{ruling}（{m['match_code']}）：{old_score} → {new_score}，{effect}。{resolution_note}"
             else:
                 raise DomainError("不支持的申诉处理选项。")
+
+            conn.execute(
+                """
+                UPDATE appeals SET status = ?, resolution_note = ?, resolved_by_user_id = ?,
+                    resolved_at = datetime('now'), next_round_started = ?
+                WHERE id = ?
+                """,
+                (status.value, resolution_note, actor_user["id"], next_started, appeal_id),
+            )
+            log_audit(
+                conn,
+                tournament_id=m["tournament_id"],
+                match_id=m["id"],
+                actor_user_id=actor_user["id"],
+                action_type=action,
+                summary=summary,
+                detail=detail,
+            )
 
         return {
             "appeal_id": appeal_id,
@@ -417,24 +356,44 @@ class AppealService:
     @staticmethod
     def _reset_downstream_chain(
         conn: sqlite3.Connection,
-        next_match_id: int | None,
-        next_slot: str | None,
+        source: sqlite3.Row,
         replacement_team_id: int,
-        tournament_id: int,
+        actor_user_id: int,
+        appeal_id: int,
     ) -> list[str]:
-        if not next_match_id:
-            return []
         reset_codes: list[str] = []
-        current_id: int | None = next_match_id
-        current_slot: str | None = next_slot
+        current_id = source["next_match_id"]
+        current_slot = source["next_slot"]
         incoming_team: int | None = replacement_team_id
 
         while current_id is not None:
-            nm = conn.execute("SELECT * FROM matches WHERE id = ?", (current_id,)).fetchone()
-            if not nm:
-                break
+            nm = AppealService._load_match(conn, current_id)
             reset_codes.append(nm["match_code"])
             conn.execute("UPDATE score_submissions SET is_active = 0 WHERE match_id = ?", (current_id,))
+
+            pending = conn.execute(
+                "SELECT id FROM appeals WHERE match_id = ? AND status = 'open'", (current_id,)
+            ).fetchone()
+            if pending:
+                note = f"上游场次 {source['match_code']} 申诉 #{appeal_id} 改判，{nm['match_code']} 重赛，原申诉失效。"
+                conn.execute(
+                    """
+                    UPDATE appeals SET status = ?, resolution_note = ?, resolved_by_user_id = ?,
+                        resolved_at = datetime('now'), next_round_started = ?
+                    WHERE id = ?
+                    """,
+                    (AppealStatus.ORGANIZER_RULING.value, note, actor_user_id,
+                     MatchStateMachine.is_started_or_beyond(nm["next_match_status"]), pending["id"]),
+                )
+                log_audit(
+                    conn,
+                    tournament_id=source["tournament_id"],
+                    match_id=current_id,
+                    actor_user_id=actor_user_id,
+                    action_type="appeal_invalidated",
+                    summary=note,
+                    detail={"appeal_id": pending["id"], "source_appeal_id": appeal_id},
+                )
 
             slot_col = "side_a_team_id" if current_slot == "side_a" else "side_b_team_id"
             new_side_a = incoming_team if slot_col == "side_a_team_id" else nm["side_a_team_id"]
@@ -460,6 +419,6 @@ class AppealService:
 
         conn.execute(
             "UPDATE tournaments SET champion_team_id = NULL, status = ? WHERE id = ?",
-            (TournamentStatus.IN_PROGRESS.value, tournament_id),
+            (TournamentStatus.IN_PROGRESS.value, source["tournament_id"]),
         )
         return reset_codes

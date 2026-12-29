@@ -6,6 +6,7 @@ import pytest
 from backend.database import Database
 from backend.domain.rules import DomainError
 from backend.seed import seed_demo_data
+from backend.services.appeal_service import AppealService
 from backend.services.match_service import MatchService
 from backend.services.registration_service import RegistrationService
 from backend.services.tournament_service import TournamentService
@@ -70,3 +71,15 @@ def test_last_registration_slot_has_one_owner(db):
     candidates = [users["stu04"], users["stu05"]]
     assert race(lambda i: entries.register_singles(event["id"], candidates[i])) == "TOURNAMENT_FULL"
     assert tournaments.get_tournament_detail(event["id"])["confirmed_teams_count"] == 4
+
+
+def test_same_match_has_one_open_appeal(db):
+    appeals = AppealService(db)
+    qf = next(m for m in TournamentService(db).get_tournament_detail(1)["matches"] if m["match_code"] == "QF1")
+
+    def submit(i):
+        player = qf["side_b_team"]["members"][i]
+        appeals.file_appeal(qf["id"], {"id": player["user_id"], "role": "athlete"}, reason="请复核计分")
+
+    assert race(submit) == "DUPLICATE_APPEAL"
+    assert len(appeals.list_disputes_and_appeals()["appeals"]) == 1

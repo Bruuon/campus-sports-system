@@ -16,6 +16,7 @@ from backend.domain.enums import (
 )
 from backend.domain.registration_time import default_deadline, normalize_deadline, registration_closed
 from backend.domain.rules import DomainError
+from backend.domain.state_machine import MatchStateMachine
 from backend.domain.strategies import FORMAT_REGISTRY, get_format_strategy
 
 
@@ -189,8 +190,8 @@ class TournamentService:
 
             teams = self._load_teams(conn, tournament_id)
             teams_by_id = {t["id"]: t for t in teams}
-            matches = self._load_matches(conn, tournament_id, teams_by_id)
             appeals = self._load_appeals(conn, tournament_id)
+            matches = self._load_matches(conn, tournament_id, teams_by_id, appeals)
             audits = self._load_audits(conn, tournament_id)
 
             confirmed_teams = sum(1 for t in teams if t["status"] == "confirmed")
@@ -499,7 +500,9 @@ class TournamentService:
         ]
 
     @staticmethod
-    def _load_matches(conn: sqlite3.Connection, tournament_id: int, teams_by_id: dict[int, dict]) -> list[dict]:
+    def _load_matches(
+        conn: sqlite3.Connection, tournament_id: int, teams_by_id: dict[int, dict], appeals: list[dict]
+    ) -> list[dict]:
         match_rows = conn.execute(
             """
             SELECT m.*, c.name AS court_name, c.venue AS court_venue,
@@ -529,25 +532,9 @@ class TournamentService:
         for s in sub_rows:
             subs_by_match.setdefault(s["match_id"], []).append(dict(s))
 
-        appeal_rows = conn.execute(
-            """
-            SELECT a.*, u.display_name AS filed_by_name, ru.display_name AS resolved_by_name,
-                   ft.name AS filed_by_team_name, wt.name AS requested_winner_name
-            FROM appeals a
-            JOIN users u ON u.id = a.filed_by_user_id
-            LEFT JOIN users ru ON ru.id = a.resolved_by_user_id
-            LEFT JOIN teams ft ON ft.id = a.filed_by_team_id
-            LEFT JOIN teams wt ON wt.id = a.requested_winner_team_id
-            WHERE a.tournament_id = ?
-            ORDER BY a.created_at DESC, a.id DESC
-            """,
-            (tournament_id,),
-        ).fetchall()
         appeals_by_match: dict[int, list[dict]] = {}
-        for a in appeal_rows:
-            d = dict(a)
-            d["next_round_started"] = bool(d["next_round_started"])
-            appeals_by_match.setdefault(a["match_id"], []).append(d)
+        for appeal in appeals:
+            appeals_by_match.setdefault(appeal["match_id"], []).append(appeal)
 
         results = []
         for m in match_rows:
@@ -593,11 +580,12 @@ class TournamentService:
     def _load_appeals(conn: sqlite3.Connection, tournament_id: int) -> list[dict]:
         rows = conn.execute(
             """
-            SELECT a.*, m.match_code, m.round_name, m.status AS match_status,
+            SELECT a.*, m.match_code, m.round_name, m.status AS match_status, nm.status AS next_match_status,
                    u.display_name AS filed_by_name, ru.display_name AS resolved_by_name,
                    ft.name AS filed_by_team_name, wt.name AS requested_winner_name
             FROM appeals a
             JOIN matches m ON m.id = a.match_id
+            LEFT JOIN matches nm ON nm.id = m.next_match_id
             JOIN users u ON u.id = a.filed_by_user_id
             LEFT JOIN users ru ON ru.id = a.resolved_by_user_id
             LEFT JOIN teams ft ON ft.id = a.filed_by_team_id
@@ -610,7 +598,10 @@ class TournamentService:
         out = []
         for r in rows:
             d = dict(r)
-            d["next_round_started"] = bool(d["next_round_started"])
+            d["next_round_started"] = (
+                MatchStateMachine.is_started_or_beyond(d["next_match_status"])
+                if d["status"] == "open" else bool(d["next_round_started"])
+            )
             out.append(d)
         return out
 
