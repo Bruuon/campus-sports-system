@@ -275,6 +275,12 @@ def test_forfeit_and_both_appeal_branches_and_champion_path(tmp_path: Path):
 
     # 2. Forfeit on QF3: Side B athlete forfeits -> Side A advances to SF2 side_a -> SF2 becomes scheduled
     qf3 = by_code["QF3"]
+    wrong_ref = client.post(
+        f"/api/matches/{qf3['id']}/forfeit",
+        json={"forfeiting_side": "side_b", "reason": "非当值裁判登记"},
+        headers=ref1,
+    )
+    assert wrong_ref.status_code == 403
     qf3_side_b_user = qf3["side_b_team"]["members"][0]["username"]
     r_forf = client.post(
         f"/api/matches/{qf3['id']}/forfeit",
@@ -283,6 +289,8 @@ def test_forfeit_and_both_appeal_branches_and_champion_path(tmp_path: Path):
     )
     assert r_forf.status_code == 200
     assert r_forf.json()["result_type"] == "forfeit"
+    assert r_forf.json()["official_score_a"] is None and r_forf.json()["official_score_b"] is None
+    assert r_forf.json()["official_game_scores"] == "W/O"
     assert r_forf.json()["winner_team_id"] == qf3["side_a_team_id"]
 
     # 3. Appeal Branch B (next round ALREADY started):
@@ -426,3 +434,31 @@ def test_badminton_score_validation_and_bye_draw_and_organizer_reset(client: Tes
     assert sf1_reset["side_a_team_id"] == qf1["side_b_team_id"]
     assert sf1_reset["status"] == "scheduled"
 
+
+def test_match_start_and_best_of_three_dispute(client: TestClient):
+    org = auth_headers(client, "org001")
+    drawn = client.post("/api/tournaments/2/draw", json={"random_seed": 11}, headers=org).json()
+    semi = next(m for m in drawn["matches"] if m["status"] == "scheduled")
+    a = auth_headers(client, semi["side_a_team"]["members"][0]["username"])
+    b = auth_headers(client, semi["side_b_team"]["members"][0]["username"])
+    url = f"/api/matches/{semi['id']}"
+    score = {"game_scores": "21-17, 21-19"}
+
+    early = client.post(f"{url}/scores", json=score, headers=a)
+    assert early.json()["code"] == "INVALID_STATE"
+    assert client.get(url).json()["submissions"] == []
+    assert client.post(f"{url}/start", headers=org).status_code == 200
+    totals = {"score_a": 2, "score_b": 0}
+    assert client.post(f"{url}/scores", json=totals, headers=a).status_code == 400
+    assert client.post(f"{url}/scores", json=score, headers=a).status_code == 200
+    other = {"game_scores": "21-17, 21-18"}
+    disputed = client.post(f"{url}/scores", json=other, headers=b).json()
+    assert disputed["status"] == "disputed"
+    assert [s["game_scores"] for s in disputed["submissions"]] == [score["game_scores"], other["game_scores"]]
+    assert client.get(f"/api/matches/{semi['next_match_id']}").json()["status"] == "pending_players"
+
+    for payload, status in [(totals, 400), (other, 200)]:
+        result = client.post(f"{url}/adjudicate", json={**payload, "ruling_note": "核对逐局记录"}, headers=org)
+        assert result.status_code == status
+    assert result.json()["official_game_scores"] == other["game_scores"]
+    assert result.json()["winner_team_id"] == semi["side_a_team_id"]

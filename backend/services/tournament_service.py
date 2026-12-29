@@ -14,7 +14,9 @@ from backend.domain.enums import (
     ScoringFormat,
     TournamentStatus,
 )
+from backend.domain.registration_time import default_deadline, normalize_deadline, registration_closed
 from backend.domain.rules import DomainError
+from backend.domain.state_machine import MatchStateMachine
 from backend.domain.strategies import FORMAT_REGISTRY, get_format_strategy
 
 
@@ -71,7 +73,7 @@ class TournamentService:
         max_teams: int = 8,
         gender_rule: str = "any",
         allowed_colleges: list[str] | None = None,
-        registration_deadline: str = "2026-05-20 18:00",
+        registration_deadline: str | None = None,
         description: str = "",
     ) -> dict:
         if not name.strip():
@@ -92,8 +94,11 @@ class TournamentService:
         if max_teams not in (4, 8, 16):
             raise DomainError("签位上限目前支持 4、8 或 16。")
 
+        deadline = default_deadline() if registration_deadline is None else normalize_deadline(registration_deadline)
+        if registration_closed(deadline):
+            raise DomainError("报名截止时间须晚于当前北京时间。", code="INVALID_REGISTRATION_DEADLINE")
         colleges_csv = ",".join(c.strip() for c in (allowed_colleges or []) if c.strip())
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             cur = conn.execute(
                 """
                 INSERT INTO tournaments (
@@ -111,7 +116,7 @@ class TournamentService:
                     max_teams,
                     g_rule.value,
                     colleges_csv,
-                    registration_deadline.strip(),
+                    deadline,
                     TournamentStatus.REGISTRATION.value,
                     description.strip(),
                     organizer_id,
@@ -187,8 +192,8 @@ class TournamentService:
 
             teams = self._load_teams(conn, tournament_id)
             teams_by_id = {t["id"]: t for t in teams}
-            matches = self._load_matches(conn, tournament_id, teams_by_id)
             appeals = self._load_appeals(conn, tournament_id)
+            matches = self._load_matches(conn, tournament_id, teams_by_id, appeals)
             audits = self._load_audits(conn, tournament_id)
 
             confirmed_teams = sum(1 for t in teams if t["status"] == "confirmed")
@@ -216,6 +221,7 @@ class TournamentService:
                 "gender_rule": t_row["gender_rule"],
                 "allowed_colleges": [c for c in t_row["allowed_colleges"].split(",") if c.strip()],
                 "registration_deadline": t_row["registration_deadline"],
+                "registration_closed": t_row["status"] != "registration" or registration_closed(t_row["registration_deadline"]),
                 "status": t_row["status"],
                 "description": t_row["description"],
                 "organizer_id": t_row["organizer_id"],
@@ -232,7 +238,7 @@ class TournamentService:
             }
 
     def run_draw(self, tournament_id: int, actor_user_id: int, random_seed: int | None = None) -> dict:
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             t_row = conn.execute("SELECT * FROM tournaments WHERE id = ?", (tournament_id,)).fetchone()
             if not t_row:
                 raise DomainError("赛事不存在。", status_code=404, code="NOT_FOUND")
@@ -253,6 +259,10 @@ class TournamentService:
 
             strategy = get_format_strategy(t_row["format_type"])
             plans = strategy.generate_matches(team_ids, t_row["max_teams"], random_seed=random_seed)
+            expired_invites = conn.execute(
+                "UPDATE teams SET status = 'withdrawn' WHERE tournament_id = ? AND status = 'pending_partner'",
+                (tournament_id,),
+            ).rowcount
 
             # Insert all matches first (reverse round order so next_match_id is already created!)
             plans_by_round_desc = sorted(plans, key=lambda p: (-p.round_number, p.match_order))
@@ -344,8 +354,14 @@ class TournamentService:
                 match_id=None,
                 actor_user_id=actor_user_id,
                 action_type="draw_generated",
-                summary=f"完成抽签并生成 {len(plans)} 场对阵（{len(team_ids)} 支已确认队伍）",
-                detail={"team_count": len(team_ids), "match_count": len(plans), "random_seed": random_seed},
+                summary=(
+                    f"完成抽签并生成 {len(plans)} 场对阵（{len(team_ids)} 支已确认队伍）"
+                    + (f"，关闭 {expired_invites} 条未确认邀请" if expired_invites else "")
+                ),
+                detail={
+                    "team_count": len(team_ids), "match_count": len(plans),
+                    "random_seed": random_seed, "expired_invites": expired_invites,
+                },
             )
 
         return self.get_tournament_detail(tournament_id)
@@ -398,7 +414,7 @@ class TournamentService:
             "stats": {
                 "total_tournaments": len(tournaments),
                 "active_tournaments": sum(1 for t in tournaments if t["status"] == "in_progress"),
-                "registration_tournaments": sum(1 for t in tournaments if t["status"] == "registration"),
+                "registration_tournaments": sum(1 for t in tournaments if not t["registration_closed"]),
                 "total_matches": totals["total_matches"] or 0,
                 "completed_matches": totals["completed_matches"] or 0,
                 "disputed_matches": totals["disputed_matches"] or 0,
@@ -424,6 +440,7 @@ class TournamentService:
             "gender_rule": row["gender_rule"],
             "allowed_colleges": [c for c in row["allowed_colleges"].split(",") if c.strip()],
             "registration_deadline": row["registration_deadline"],
+            "registration_closed": row["status"] != "registration" or registration_closed(row["registration_deadline"]),
             "status": row["status"],
             "description": row["description"],
             "organizer_id": row["organizer_id"],
@@ -485,7 +502,9 @@ class TournamentService:
         ]
 
     @staticmethod
-    def _load_matches(conn: sqlite3.Connection, tournament_id: int, teams_by_id: dict[int, dict]) -> list[dict]:
+    def _load_matches(
+        conn: sqlite3.Connection, tournament_id: int, teams_by_id: dict[int, dict], appeals: list[dict]
+    ) -> list[dict]:
         match_rows = conn.execute(
             """
             SELECT m.*, c.name AS court_name, c.venue AS court_venue,
@@ -515,25 +534,9 @@ class TournamentService:
         for s in sub_rows:
             subs_by_match.setdefault(s["match_id"], []).append(dict(s))
 
-        appeal_rows = conn.execute(
-            """
-            SELECT a.*, u.display_name AS filed_by_name, ru.display_name AS resolved_by_name,
-                   ft.name AS filed_by_team_name, wt.name AS requested_winner_name
-            FROM appeals a
-            JOIN users u ON u.id = a.filed_by_user_id
-            LEFT JOIN users ru ON ru.id = a.resolved_by_user_id
-            LEFT JOIN teams ft ON ft.id = a.filed_by_team_id
-            LEFT JOIN teams wt ON wt.id = a.requested_winner_team_id
-            WHERE a.tournament_id = ?
-            ORDER BY a.created_at DESC, a.id DESC
-            """,
-            (tournament_id,),
-        ).fetchall()
         appeals_by_match: dict[int, list[dict]] = {}
-        for a in appeal_rows:
-            d = dict(a)
-            d["next_round_started"] = bool(d["next_round_started"])
-            appeals_by_match.setdefault(a["match_id"], []).append(d)
+        for appeal in appeals:
+            appeals_by_match.setdefault(appeal["match_id"], []).append(appeal)
 
         results = []
         for m in match_rows:
@@ -579,11 +582,12 @@ class TournamentService:
     def _load_appeals(conn: sqlite3.Connection, tournament_id: int) -> list[dict]:
         rows = conn.execute(
             """
-            SELECT a.*, m.match_code, m.round_name, m.status AS match_status,
+            SELECT a.*, m.match_code, m.round_name, m.status AS match_status, nm.status AS next_match_status,
                    u.display_name AS filed_by_name, ru.display_name AS resolved_by_name,
                    ft.name AS filed_by_team_name, wt.name AS requested_winner_name
             FROM appeals a
             JOIN matches m ON m.id = a.match_id
+            LEFT JOIN matches nm ON nm.id = m.next_match_id
             JOIN users u ON u.id = a.filed_by_user_id
             LEFT JOIN users ru ON ru.id = a.resolved_by_user_id
             LEFT JOIN teams ft ON ft.id = a.filed_by_team_id
@@ -596,7 +600,10 @@ class TournamentService:
         out = []
         for r in rows:
             d = dict(r)
-            d["next_round_started"] = bool(d["next_round_started"])
+            d["next_round_started"] = (
+                MatchStateMachine.is_started_or_beyond(d["next_match_status"])
+                if d["status"] == "open" else bool(d["next_round_started"])
+            )
             out.append(d)
         return out
 

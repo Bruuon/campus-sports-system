@@ -5,11 +5,9 @@ from backend.domain.enums import (
     EntryMode,
     FormatType,
     GenderRule,
-    MatchStatus,
-    RegistrationStatus,
     ScoringFormat,
-    TournamentStatus,
 )
+from backend.domain.registration_time import default_deadline
 from backend.services.auth_service import hash_password
 from backend.services.match_service import MatchService
 from backend.services.registration_service import RegistrationService
@@ -25,7 +23,7 @@ def seed_demo_data(db: Database, force_reset: bool = False) -> None:
         db.db_path.unlink()
     db.init_schema()
 
-    with db.transaction() as conn:
+    with db.transaction(write=True) as conn:
         existing_users = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
         if existing_users > 0:
             return
@@ -108,7 +106,7 @@ def seed_demo_data(db: Database, force_reset: bool = False) -> None:
         max_teams=8,
         gender_rule=GenderRule.ANY.value,
         allowed_colleges=[],
-        registration_deadline="2026-04-18 18:00",
+        registration_deadline=default_deadline(),
         description="全校 8 支双打队单败淘汰赛（一局 21 分制），共 7 场决出校园冠军。涵盖完整抽签对阵、比分双端核对、争议裁决与晋级追踪。",
     )
     t1_id = t1["id"]
@@ -128,6 +126,9 @@ def seed_demo_data(db: Database, force_reset: bool = False) -> None:
 
     # Deterministic seed so bracket slots are crisp and reproducible
     t1_drawn = t_svc.run_draw(t1_id, org_id, random_seed=42)
+    # 公开赛使用固定历史赛程，报名与抽签完成后记录历史截止日期。
+    with db.transaction(write=True) as conn:
+        conn.execute("UPDATE tournaments SET registration_deadline = '2026-04-18 18:00' WHERE id = ?", (t1_id,))
     matches_by_code = {m["match_code"]: m for m in t1_drawn["matches"]}
 
     # Assign courts, referees & time slots cleanly
@@ -179,12 +180,12 @@ def seed_demo_data(db: Database, force_reset: bool = False) -> None:
     m_svc.submit_score(qf4["id"], side_captain(qf4, "side_b"), score_a=18, score_b=21)
 
     # ------------------------------------------------------------------
-    # Tournament 2: Women's Singles (Registration Open — 4/8 slots)
+    # Tournament 2: Women's Singles (Registration Open — 3/8 slots)
     # Showcases: Singles registration, Gender check, Duplicate check, Draw!
     # ------------------------------------------------------------------
     t2 = t_svc.create_tournament(
         org_id,
-        name="2026 春季校园羽毛球女子单打锦标赛",
+        name="校园羽毛球女子单打锦标赛",
         sport="羽毛球",
         entry_mode=EntryMode.SINGLES.value,
         format_type=FormatType.SINGLE_ELIMINATION.value,
@@ -192,8 +193,8 @@ def seed_demo_data(db: Database, force_reset: bool = False) -> None:
         max_teams=8,
         gender_rule=GenderRule.WOMEN.value,
         allowed_colleges=[],
-        registration_deadline="2026-04-28 20:00",
-        description="面向全校女生的单打淘汰赛（三局两胜 21 分制），支持个人直接报名与资格自动校验，满 4 人即可抽签。",
+        registration_deadline=default_deadline(),
+        description="面向全校女生的单打淘汰赛（三局两胜 21 分制），支持个人直接报名与资格自动校验，满 2 人即可抽签。",
     )
     r_svc.register_singles(t2["id"], u_map["stu05"])
     r_svc.register_singles(t2["id"], u_map["stu09"])
@@ -205,7 +206,7 @@ def seed_demo_data(db: Database, force_reset: bool = False) -> None:
     # ------------------------------------------------------------------
     t3 = t_svc.create_tournament(
         org_id,
-        name="2026 学院杯混合双打挑战赛",
+        name="学院杯混合双打挑战赛",
         sport="羽毛球",
         entry_mode=EntryMode.DOUBLES.value,
         format_type=FormatType.SINGLE_ELIMINATION.value,
@@ -213,7 +214,7 @@ def seed_demo_data(db: Database, force_reset: bool = False) -> None:
         max_teams=4,
         gender_rule=GenderRule.MIXED.value,
         allowed_colleges=["计算机学院", "软件学院", "电子工程学院"],
-        registration_deadline="2026-05-05 18:00",
+        registration_deadline=default_deadline(days=14),
         description="限定计算机、软件、电子三院参与的混合双打邀请赛（须 1 男 1 女组队并由搭档确认），4 队单败淘汰。",
     )
     r_svc.create_doubles_team(t3["id"], u_map["stu11"], u_map["stu12"], "计科双星", auto_confirm=True)

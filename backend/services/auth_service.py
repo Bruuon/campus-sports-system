@@ -18,7 +18,7 @@ class AuthService:
         self.db = db
 
     def login(self, username: str, password: str) -> dict:
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             row = conn.execute(
                 "SELECT id, username, display_name, role, student_id, college, gender, password_hash "
                 "FROM users WHERE username = ?",
@@ -34,7 +34,7 @@ class AuthService:
             }
 
     def logout(self, token: str) -> None:
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
 
     def get_user_by_token(self, token: str | None) -> dict | None:

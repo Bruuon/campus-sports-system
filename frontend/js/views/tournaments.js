@@ -10,7 +10,7 @@ import {
 const COLLEGES = ["计算机学院", "软件学院", "电子工程学院", "经济管理学院", "外国语学院", "自动化学院"];
 
 export async function renderTournaments(root, ctx) {
-  const [{ tournaments }, { formats }, { users: athletes }] = await Promise.all([
+  const [{ tournaments }, { formats, default_registration_deadline }, { users: athletes }] = await Promise.all([
     api.get("/api/tournaments"),
     api.get("/api/formats"),
     api.get("/api/auth/accounts?role=athlete"),
@@ -49,11 +49,11 @@ export async function renderTournaments(root, ctx) {
           <div class="form-grid-2">
             <label class="field">
               <span>赛事名称</span>
-              <input name="name" required placeholder="例如：2026 秋季校园羽毛球男子单打赛" />
+              <input name="name" required placeholder="例如：秋季校园羽毛球男子单打赛" />
             </label>
             <label class="field">
-              <span>报名截止时间</span>
-              <input name="registration_deadline" value="2026-05-25 18:00" required />
+              <span>报名截止时间（北京时间）</span>
+              <input type="datetime-local" name="registration_deadline" value="${esc(default_registration_deadline.replace(" ", "T"))}" required />
             </label>
           </div>
           <div class="form-grid-2">
@@ -129,8 +129,9 @@ export async function renderTournaments(root, ctx) {
 
   let detailHtml = "";
   if (activeDetail) {
-    // Check if current athlete has a pending partner invite in this tournament
-    const myPendingInvites = isAthlete
+    const beforeDraw = ["registration", "ready_for_draw"].includes(activeDetail.status);
+    const accepting = activeDetail.status === "registration" && !activeDetail.registration_closed;
+    const myPendingInvites = isAthlete && beforeDraw
       ? activeDetail.teams.filter(
           (team) =>
             team.status === "pending_partner" &&
@@ -143,10 +144,10 @@ export async function renderTournaments(root, ctx) {
         (team) => `
         <div class="alert alert-warning" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
           <div>
-            <strong>收到双打组队邀请：</strong>队长 ${esc(team.members[0]?.display_name)} 邀请您加入队伍「<strong>${esc(team.name)}</strong>」。确认后报名正式生效。
+            <strong>收到双打组队邀请：</strong>队长 ${esc(team.members[0]?.display_name)} 邀请您加入队伍「<strong>${esc(team.name)}</strong>」。${accepting ? "确认后报名正式生效。" : "报名已截止。"}
           </div>
           <div style="display:flex; gap:8px;">
-            <button class="btn btn-primary btn-sm" data-respond-team="${team.id}" data-accept="true">确认加入并报名</button>
+            ${accepting ? `<button class="btn btn-primary btn-sm" data-respond-team="${team.id}" data-accept="true">确认加入并报名</button>` : ""}
             <button class="btn btn-secondary btn-sm" data-respond-team="${team.id}" data-accept="false">拒绝邀请</button>
           </div>
         </div>
@@ -156,13 +157,15 @@ export async function renderTournaments(root, ctx) {
 
     // Registration Action Box
     let regBoxHtml = "";
-    if (activeDetail.status !== "registration") {
+    if (!beforeDraw) {
       regBoxHtml = `
         <div class="alert alert-info" style="margin-bottom:0;">
           本赛事已完成抽签并进入「${activeDetail.status === "in_progress" ? "进行中" : "已结束"}」阶段，报名已关闭。
           <a href="#bracket" style="text-decoration:underline; font-weight:700; margin-left:6px;">前往查看对阵图 →</a>
         </div>
       `;
+    } else if (!accepting) {
+      regBoxHtml = `<div class="alert alert-info" style="margin-bottom:0;">报名已截止。抽签前仍可撤回报名。</div>`;
     } else if (!isAthlete) {
       regBoxHtml = `
         <div class="alert alert-info" style="margin-bottom:0;">
@@ -217,12 +220,12 @@ export async function renderTournaments(root, ctx) {
               .map(
                 (m) =>
                   `${esc(m.display_name)}（${m.gender === "M" ? "男" : "女"}/${esc(m.college)}${
-                    m.member_role === "partner" && !m.confirmed ? " · 待确认" : ""
+                    accepting && team.status === "pending_partner" && m.member_role === "partner" && !m.confirmed ? " · 待确认" : ""
                   }）`
               )
               .join(" ＋ ");
             const canWithdraw =
-              activeDetail.status === "registration" &&
+              beforeDraw &&
               team.status !== "withdrawn" &&
               (isOrganizer || (user && team.members.some((m) => m.user_id === user.id)));
 
@@ -230,7 +233,7 @@ export async function renderTournaments(root, ctx) {
               <tr>
                 <td><strong>${esc(team.name)}</strong></td>
                 <td>${membersText}</td>
-                <td>${statusPill(team.status)}</td>
+                <td>${team.status === "pending_partner" && !accepting ? "未确认，报名已关闭" : statusPill(team.status)}</td>
                 <td>
                   ${
                     canWithdraw
@@ -253,7 +256,7 @@ export async function renderTournaments(root, ctx) {
               <h2 class="card-title" style="font-size:18px;">${esc(activeDetail.name)}</h2>
               <p class="secondary" style="margin:4px 0 0; font-size:13px;">${esc(activeDetail.description)}</p>
             </div>
-            ${statusPill(activeDetail.status)}
+            ${statusPill(beforeDraw && !accepting ? "ready_for_draw" : activeDetail.status)}
           </div>
 
           <div class="tournament-meta" style="margin-bottom:14px;">
@@ -263,14 +266,14 @@ export async function renderTournaments(root, ctx) {
             <span class="meta-chip">性别：${esc(GENDER_RULE_LABEL[activeDetail.gender_rule])}</span>
             <span class="meta-chip">计分：${esc(SCORING_LABEL[activeDetail.scoring_format])}</span>
             <span class="meta-chip">学院限制：${activeDetail.allowed_colleges.length ? esc(activeDetail.allowed_colleges.join("、")) : "全校开放"}</span>
-            <span class="meta-chip tabular">截止：${esc(activeDetail.registration_deadline)}</span>
+            <span class="meta-chip tabular">报名截止（北京时间）：${esc(activeDetail.registration_deadline)}</span>
           </div>
 
           <div style="display:flex; justify-content:space-between; align-items:center; margin:16px 0 10px; gap:10px; flex-wrap:wrap;">
             <h3 style="margin:0; font-size:15px;">参赛队伍名单（已确认 ${activeDetail.confirmed_teams_count} 支）</h3>
             <div style="display:flex; gap:8px;">
               ${
-                activeDetail.status === "registration" && isOrganizer
+                beforeDraw && isOrganizer
                   ? `<button class="btn btn-dark btn-sm" id="run-draw-btn" ${activeDetail.confirmed_teams_count < 2 ? "disabled" : ""}>抽签生成对阵表</button>`
                   : ""
               }
@@ -307,7 +310,7 @@ export async function renderTournaments(root, ctx) {
             <h3 class="card-title" style="margin-bottom:10px;">资格与防重复核验规则</h3>
             <ul class="secondary" style="margin:0; padding-left:18px; font-size:13px; display:flex; flex-direction:column; gap:6px;">
               <li>同一选手在同一赛事中只能属于 1 支有效队伍（含待搭档确认）。</li>
-              <li>双打组队禁止选择本人，且须由被邀请搭档确认后方计入正式名额。</li>
+              <li>双打须由搭档在报名期内确认。抽签时未确认的邀请自动失效。</li>
               <li>混合双打强制校验 1 男 1 女；限定学院赛事会自动拦截非指定学院选手。</li>
               <li>抽签前支持撤回报名；抽签开赛后退赛需在具体场次执行「弃权」。</li>
             </ul>
@@ -367,7 +370,7 @@ export async function renderTournaments(root, ctx) {
       max_teams: Number(fd.get("max_teams")),
       gender_rule: fd.get("gender_rule"),
       allowed_colleges: fd.getAll("allowed_colleges"),
-      registration_deadline: fd.get("registration_deadline"),
+      registration_deadline: fd.get("registration_deadline").replace("T", " "),
       description: fd.get("description") || "",
     };
     try {

@@ -1,4 +1,5 @@
 import { api, esc, statusPill } from "../api.js";
+import { gameScores, officialScore, readScore, scoreFields } from "../scores.js";
 
 export async function renderDisputes(root, ctx) {
   const data = await api.get("/api/disputes-appeals");
@@ -44,6 +45,7 @@ export async function renderDisputes(root, ctx) {
                     subA
                       ? `
                     <div class="tabular" style="font-size:20px; font-weight:800;">${subA.score_a} : ${subA.score_b}</div>
+                    ${gameScores(d, subA.game_scores)}
                     <div style="font-size:12.5px;">主张胜方：<strong>${esc(subA.claimed_winner_name)}</strong></div>
                     <div class="muted" style="font-size:12px;">提交人：${esc(subA.submitted_by_name)} · ${esc(subA.note || "无备注")}</div>
                   `
@@ -57,6 +59,7 @@ export async function renderDisputes(root, ctx) {
                     subB
                       ? `
                     <div class="tabular" style="font-size:20px; font-weight:800;">${subB.score_a} : ${subB.score_b}</div>
+                    ${gameScores(d, subB.game_scores)}
                     <div style="font-size:12.5px;">主张胜方：<strong>${esc(subB.claimed_winner_name)}</strong></div>
                     <div class="muted" style="font-size:12px;">提交人：${esc(subB.submitted_by_name)} · ${esc(subB.note || "无备注")}</div>
                   `
@@ -68,22 +71,15 @@ export async function renderDisputes(root, ctx) {
               ${
                 canAdjudicate
                   ? `
-                <form class="adjudicate-inline-form" data-match-id="${d.id}" data-scoring="${esc(d.scoring_format)}">
+                <form class="adjudicate-inline-form" data-match-id="${d.id}">
                   <div class="section-mini-title">裁判核实并录入正式裁决比分（甲:乙）</div>
                   <div class="form-row-3">
-                    <label class="field" style="margin-bottom:0;">
-                      <span>甲方（${esc(d.side_a_name)}）得分</span>
-                      <input type="number" name="score_a" min="0" max="30" required placeholder="如 21" />
-                    </label>
-                    <label class="field" style="margin-bottom:0;">
-                      <span>乙方（${esc(d.side_b_name)}）得分</span>
-                      <input type="number" name="score_b" min="0" max="30" required placeholder="如 19" />
-                    </label>
-                    <div class="field field-align-end" style="margin-bottom:0;">
+                    ${scoreFields(d)}
+                    <div class="field field-align-end">
                       <button type="submit" class="btn btn-danger">确认裁决并更新晋级</button>
                     </div>
                   </div>
-                  <label class="field" style="margin-top:10px; margin-bottom:0;">
+                  <label class="field" style="margin-bottom:0;">
                     <span>裁决与现场核实说明（必填，写入留痕日志）</span>
                     <input name="ruling_note" required placeholder="例如：核对裁判记分表与司线记录，确认末球压线有效，甲方 21:19 胜。" />
                   </label>
@@ -103,7 +99,12 @@ export async function renderDisputes(root, ctx) {
     ? appeals
         .map((a) => {
           const isOpen = a.status === "open";
-          const canResolve = isOpen && (a.next_round_started ? isOrganizer : isOrganizer || isReferee);
+          const canResolve = isOpen && (isOrganizer || (isReferee && !a.next_round_started));
+          const reviewHint = a.next_round_started
+            ? `下一轮 ${esc(a.next_match_code)} 已开赛。组织者可单独更正比分。改判胜方时，系统将重置受影响的后续场次。`
+            : a.next_match_code
+            ? "下一轮尚未开赛。裁判或组织者可复核成绩，改判胜方后系统会同步更新晋级名单。"
+            : "决赛可由裁判或组织者复核。改判胜方后系统会同步更新冠军。";
 
           return `
             <div class="card">
@@ -113,20 +114,14 @@ export async function renderDisputes(root, ctx) {
                     申诉 #${a.id} · ${esc(a.match_code)}（${esc(a.side_a_name)} vs ${esc(a.side_b_name)}）
                   </h3>
                   <div class="muted" style="font-size:12.5px; margin-top:2px;">
-                    ${esc(a.tournament_name)} · 申诉人：${esc(a.filed_by_name)}（${esc(a.filed_by_team_name || "")}） · 原判：${a.official_score_a}:${a.official_score_b}（胜方 ${esc(a.winner_team_name)}）
+                    ${esc(a.tournament_name)} · 申诉人：${esc(a.filed_by_name)}（${esc(a.filed_by_team_name || "")}）
+                    ${isOpen ? ` · 原判 ${esc(officialScore(a))}（胜方 ${esc(a.winner_team_name)}）${gameScores(a, a.official_game_scores)}` : ""}
                   </div>
                 </div>
                 ${statusPill(a.status)}
               </div>
 
-              <div class="alert ${a.next_round_started ? "alert-danger" : "alert-info"}">
-                <strong>${a.next_round_started ? "⚠️ 下一轮（" + esc(a.next_match_code) + "）已开赛：" : "下一轮尚未开赛："}</strong>
-                ${
-                  a.next_round_started
-                    ? "系统已拦截普通改判，升级由「组织者」专项裁决（可选择保留已开赛格局记入档案，或重置下一轮并改判），全程保留修改记录。"
-                    : "裁判或组织者可复核并直接更正成绩，如胜方改变将自动同步更新下一轮晋级名单。"
-                }
-              </div>
+              ${isOpen ? `<div class="alert ${a.next_round_started ? "alert-danger" : "alert-info"}">${reviewHint}</div>` : ""}
 
               <p style="margin:0 0 12px;"><strong>申诉理由：</strong>${esc(a.reason)}</p>
 
@@ -141,14 +136,11 @@ export async function renderDisputes(root, ctx) {
                       <span>复核处理方式</span>
                       <select name="decision" class="appeal-decision-select">
                         <option value="reject">驳回申诉，维持原判</option>
-                        ${
-                          !a.next_round_started
-                            ? `<option value="uphold">申诉成立：更正比分并同步更新下一轮名单</option>`
-                            : `
-                          <option value="record_ruling">组织者专项裁决：维持已开赛格局并记入更正说明</option>
-                          <option value="void_and_reset_next">组织者专项裁决：改判成绩并重置受影响后续场次</option>
-                        `
-                        }
+                        <option value="uphold">${a.next_round_started ? "更正比分，维持胜方" : "申诉成立，更正比赛成绩"}</option>
+                        ${a.next_round_started ? `
+                          <option value="record_ruling">维持原判，记录专项复核意见</option>
+                          <option value="void_and_reset_next">改判胜方并重置受影响的后续场次</option>
+                        ` : ""}
                       </select>
                     </label>
                     <label class="field">
@@ -157,14 +149,7 @@ export async function renderDisputes(root, ctx) {
                     </label>
                   </div>
                   <div class="form-grid-2 revised-score-fields hidden">
-                    <label class="field">
-                      <span>更正后甲方（${esc(a.side_a_name)}）得分</span>
-                      <input type="number" name="revised_score_a" min="0" max="30" placeholder="如 21" />
-                    </label>
-                    <label class="field">
-                      <span>更正后乙方（${esc(a.side_b_name)}）得分</span>
-                      <input type="number" name="revised_score_b" min="0" max="30" placeholder="如 18" />
-                    </label>
+                    ${scoreFields(a, "revised_")}
                   </div>
                   <button type="submit" class="btn btn-dark btn-sm">提交复核裁决</button>
                 </form>
@@ -175,7 +160,7 @@ export async function renderDisputes(root, ctx) {
           `;
         })
         .join("")
-    : `<div class="card"><p class="muted" style="margin:0;">当前暂无赛后申诉记录。参赛选手可在任意「已结束」的比赛详情中发起申诉，体验「下一轮未开赛直接改判」与「下一轮已开赛升级组织者裁决」两条规则。</p></div>`;
+    : `<div class="card"><p class="muted" style="margin:0;">当前暂无赛后申诉。参赛选手可在双方参赛且已结束的场次详情中提交申诉。</p></div>`;
 
   root.innerHTML = `
     <div class="page-shell">
@@ -242,8 +227,7 @@ export async function renderDisputes(root, ctx) {
       const fd = new FormData(form);
       try {
         await api.post(`/api/matches/${matchId}/adjudicate`, {
-          score_a: Number(fd.get("score_a")),
-          score_b: Number(fd.get("score_b")),
+          ...readScore(fd),
           ruling_note: fd.get("ruling_note"),
         });
         ctx.toast("争议裁决完成，正式成绩已生效并更新下一轮晋级名单！");
@@ -260,6 +244,9 @@ export async function renderDisputes(root, ctx) {
     const syncVisibility = () => {
       const needsScore = select.value === "uphold" || select.value === "void_and_reset_next";
       scoreBox.classList.toggle("hidden", !needsScore);
+      scoreBox.querySelectorAll("input").forEach((input) => {
+        input.disabled = !needsScore;
+      });
     };
     select.addEventListener("change", syncVisibility);
     syncVisibility();
@@ -274,8 +261,7 @@ export async function renderDisputes(root, ctx) {
         resolution_note: fd.get("resolution_note"),
       };
       if (decision === "uphold" || decision === "void_and_reset_next") {
-        payload.revised_score_a = Number(fd.get("revised_score_a"));
-        payload.revised_score_b = Number(fd.get("revised_score_b"));
+        Object.assign(payload, readScore(fd, "revised_"));
       }
       try {
         await api.post(`/api/appeals/${appealId}/resolve`, payload);
@@ -283,6 +269,9 @@ export async function renderDisputes(root, ctx) {
         ctx.rerender();
       } catch (err) {
         ctx.toast(err.message, "error");
+        if (form.dataset.nextStarted === "0" && ["ORGANIZER_REQUIRED", "NEXT_ROUND_STARTED"].includes(err.code)) {
+          ctx.rerender();
+        }
       }
     });
   });

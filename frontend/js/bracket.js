@@ -36,12 +36,14 @@ export function renderBracket(container, tournament, { highlightTeamId = null, o
     .map((r) => {
       const cards = r.matches
         .map((m) => {
-          const aName = m.side_a_team ? m.side_a_team.name : "待定";
-          const bName = m.side_b_team ? m.side_b_team.name : "待定";
+          const emptySlot = m.result_type === "bye" ? "轮空" : "待定";
+          const aName = m.side_a_team?.name ?? emptySlot;
+          const bName = m.side_b_team?.name ?? emptySlot;
           const aWin = m.winner_team_id && m.winner_team_id === m.side_a_team_id;
           const bWin = m.winner_team_id && m.winner_team_id === m.side_b_team_id;
-          const scoreA = m.official_score_a !== null && m.official_score_a !== undefined ? m.official_score_a : "—";
-          const scoreB = m.official_score_b !== null && m.official_score_b !== undefined ? m.official_score_b : "—";
+          const forfeit = m.result_type === "forfeit";
+          const scoreA = forfeit ? (aWin ? "胜" : "弃权") : m.official_score_a ?? "—";
+          const scoreB = forfeit ? (bWin ? "胜" : "弃权") : m.official_score_b ?? "—";
           const pathClass = isOnHighlightPath(m) ? "is-champion-path" : "";
 
           return `

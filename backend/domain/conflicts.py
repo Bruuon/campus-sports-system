@@ -22,7 +22,7 @@ class ScheduledMatchSnapshot:
 
 @dataclass(frozen=True)
 class ScheduleConflict:
-    conflict_type: str  # 'court' | 'referee' | 'athlete'
+    conflict_type: str  # 'court' | 'referee' | 'athlete' | 'round_order'
     severity: str  # 'error'
     resource_label: str
     conflicting_match_id: int
@@ -55,8 +55,19 @@ def intervals_overlap(start_a: datetime, end_a: datetime, start_b: datetime, end
     return start_a < end_b and start_b < end_a
 
 
+def precedes(first: int, second: int, next_matches: dict[int, int]) -> bool:
+    """Walk a single-elimination path, including rounds without a time slot."""
+    seen = set()
+    while first in next_matches and first not in seen:
+        seen.add(first)
+        first = next_matches[first]
+        if first == second:
+            return True
+    return False
+
+
 class ConflictDetector:
-    """Checks court, referee, and athlete time-window overlaps across all scheduled matches."""
+    """Checks bracket order and overlapping reservations."""
 
     @staticmethod
     def detect(
@@ -67,6 +78,7 @@ class ConflictDetector:
         duration_minutes: int,
         target_athlete_ids: set[int],
         existing_matches: list[ScheduledMatchSnapshot],
+        next_matches: dict[int, int] | None = None,
     ) -> list[ScheduleConflict]:
         start_a = parse_iso_datetime(scheduled_start)
         end_a = start_a + timedelta(minutes=duration_minutes)
@@ -79,10 +91,24 @@ class ConflictDetector:
                 continue
             start_b = parse_iso_datetime(other.scheduled_start)
             end_b = start_b + timedelta(minutes=other.duration_minutes)
+            window_str = f"{start_b.strftime('%m-%d %H:%M')}–{end_b.strftime('%H:%M')}"
+            if next_matches:
+                too_early = start_a < end_b and precedes(other.match_id, target_match_id, next_matches)
+                too_late = start_b < end_a and precedes(target_match_id, other.match_id, next_matches)
+                if too_early or too_late:
+                    limit = f"须在 {other.match_code} 结束后开赛" if too_early else f"须在 {other.match_code} 开赛前结束"
+                    conflicts.append(ScheduleConflict(
+                        conflict_type="round_order",
+                        severity="error",
+                        resource_label="轮次顺序",
+                        conflicting_match_id=other.match_id,
+                        conflicting_match_code=other.match_code,
+                        conflicting_tournament_name=other.tournament_name,
+                        conflicting_time_window=window_str,
+                        message=f"轮次冲突：本场{limit}（{other.tournament_name}，{window_str}）。",
+                    ))
             if not intervals_overlap(start_a, end_a, start_b, end_b):
                 continue
-
-            window_str = f"{start_b.strftime('%m-%d %H:%M')}–{end_b.strftime('%H:%M')}"
 
             if court_id is not None and other.court_id == court_id:
                 conflicts.append(

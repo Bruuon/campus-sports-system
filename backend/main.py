@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from backend.database import DEFAULT_DB_PATH, Database
+from backend.domain.registration_time import default_deadline
 from backend.domain.rules import DomainError
 from backend.seed import seed_demo_data
 from backend.services.appeal_service import AppealService
@@ -36,7 +37,7 @@ class CreateTournamentRequest(BaseModel):
     max_teams: int = 8
     gender_rule: str = "any"
     allowed_colleges: list[str] = Field(default_factory=list)
-    registration_deadline: str = "2026-05-20 18:00"
+    registration_deadline: str = Field(default_factory=default_deadline)
     description: str = ""
 
 
@@ -172,7 +173,7 @@ def create_app(db_path: Path | str = DEFAULT_DB_PATH, seed_on_startup: bool = Tr
 
     @app.get("/api/formats")
     def list_formats():
-        return {"formats": tournament_svc.list_format_catalog()}
+        return {"formats": tournament_svc.list_format_catalog(), "default_registration_deadline": default_deadline()}
 
     @app.get("/api/tournaments")
     def list_tournaments():

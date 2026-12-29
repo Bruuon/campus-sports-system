@@ -32,33 +32,63 @@ class SchedulingService:
         scheduled_start: str,
         duration_minutes: int = 40,
     ) -> list[dict]:
+        with self.db.transaction() as conn:
+            target = self._load_target(conn, match_id)
+            return self._find_conflicts(conn, target, court_id, referee_id, scheduled_start, duration_minutes)
+
+    @staticmethod
+    def _load_target(conn: sqlite3.Connection, match_id: int) -> sqlite3.Row:
+        target = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
+        if not target:
+            raise DomainError("比赛场次不存在。", status_code=404, code="NOT_FOUND")
+        return target
+
+    @staticmethod
+    def _next_matches(conn: sqlite3.Connection) -> dict[int, int]:
+        # Include unscheduled rounds so an early final still conflicts with its quarterfinals.
+        return dict(conn.execute(
+            "SELECT id, next_match_id FROM matches WHERE next_match_id IS NOT NULL AND result_type IS NOT 'bye'"
+        ))
+
+    @classmethod
+    def _find_conflicts(
+        cls, conn: sqlite3.Connection, target: sqlite3.Row, court_id: int | None,
+        referee_id: int | None, scheduled_start: str, duration_minutes: int,
+    ) -> list[dict]:
         try:
-            parse_iso_datetime(scheduled_start)
+            start = parse_iso_datetime(scheduled_start)
+            if start.tzinfo or start.second or start.microsecond:
+                raise ValueError
         except ValueError as exc:
             raise DomainError("开赛时间格式无效，请使用 YYYY-MM-DD HH:MM 格式。") from exc
         if duration_minutes < 15 or duration_minutes > 180:
             raise DomainError("单场预计时长应在 15 至 180 分钟之间。")
 
-        with self.db.transaction() as conn:
-            target = conn.execute(
-                "SELECT id, side_a_team_id, side_b_team_id FROM matches WHERE id = ?",
-                (match_id,),
-            ).fetchone()
-            if not target:
-                raise DomainError("比赛场次不存在。", status_code=404, code="NOT_FOUND")
+        conflicts = ConflictDetector.detect(
+            target_match_id=target["id"],
+            court_id=court_id,
+            referee_id=referee_id,
+            scheduled_start=scheduled_start,
+            duration_minutes=duration_minutes,
+            target_athlete_ids=cls._get_match_athlete_ids(conn, target["side_a_team_id"], target["side_b_team_id"]),
+            existing_matches=cls._load_scheduled_snapshots(conn),
+            next_matches=cls._next_matches(conn),
+        )
+        return [c.to_dict() for c in conflicts]
 
-            target_athletes = self._get_match_athlete_ids(conn, target["side_a_team_id"], target["side_b_team_id"])
-            snapshots = self._load_scheduled_snapshots(conn)
-            conflicts = ConflictDetector.detect(
-                target_match_id=match_id,
-                court_id=court_id,
-                referee_id=referee_id,
-                scheduled_start=scheduled_start,
-                duration_minutes=duration_minutes,
-                target_athlete_ids=target_athletes,
-                existing_matches=snapshots,
+    @classmethod
+    def ensure_available(
+        cls, conn: sqlite3.Connection, target: sqlite3.Row, court_id: int | None,
+        referee_id: int | None, scheduled_start: str, duration_minutes: int,
+    ) -> None:
+        conflicts = cls._find_conflicts(conn, target, court_id, referee_id, scheduled_start, duration_minutes)
+        if conflicts:
+            raise DomainError(
+                f"排班存在冲突，请调整后再操作。{conflicts[0]['message']}",
+                status_code=409,
+                code="SCHEDULE_CONFLICT",
+                details={"conflicts": conflicts},
             )
-            return [c.to_dict() for c in conflicts]
 
     def assign_schedule(
         self,
@@ -70,25 +100,9 @@ class SchedulingService:
         scheduled_start: str,
         duration_minutes: int = 40,
     ) -> dict:
-        conflicts = self.check_conflicts(
-            match_id,
-            court_id=court_id,
-            referee_id=referee_id,
-            scheduled_start=scheduled_start,
-            duration_minutes=duration_minutes,
-        )
-        if conflicts:
-            raise DomainError(
-                "排班存在时间冲突，请根据冲突提醒调整场地、裁判或开赛时间。",
-                status_code=409,
-                code="SCHEDULE_CONFLICT",
-                details={"conflicts": conflicts},
-            )
-
-        with self.db.transaction() as conn:
-            m = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
-            if not m:
-                raise DomainError("比赛场次不存在。", status_code=404, code="NOT_FOUND")
+        with self.db.transaction(write=True) as conn:
+            m = self._load_target(conn, match_id)
+            self.ensure_available(conn, m, court_id, referee_id, scheduled_start, duration_minutes)
             if court_id is not None:
                 c = conn.execute("SELECT id, name FROM courts WHERE id = ?", (court_id,)).fetchone()
                 if not c:
@@ -105,7 +119,7 @@ class SchedulingService:
             else:
                 ref_label = "未指派裁判"
 
-            normalized_start = scheduled_start.strip().replace("T", " ")[:16]
+            normalized_start = parse_iso_datetime(scheduled_start).strftime("%Y-%m-%d %H:%M")
             conn.execute(
                 """
                 UPDATE matches
@@ -168,6 +182,7 @@ class SchedulingService:
             ).fetchall()
 
             snapshots = self._load_scheduled_snapshots(conn)
+            next_matches = self._next_matches(conn)
             snap_by_id = {s.match_id: s for s in snapshots}
 
             matches_out = []
@@ -186,6 +201,7 @@ class SchedulingService:
                         duration_minutes=s.duration_minutes,
                         target_athlete_ids=set(s.athlete_ids),
                         existing_matches=snapshots,
+                        next_matches=next_matches,
                     )
                     m_conflicts = [c.to_dict() for c in found]
                     for c in found:

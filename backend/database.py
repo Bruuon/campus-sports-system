@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Iterator
 
@@ -154,6 +154,10 @@ CREATE INDEX IF NOT EXISTS idx_teams_tournament ON teams(tournament_id);
 CREATE INDEX IF NOT EXISTS idx_team_members_lookup ON team_members(tournament_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_matches_tournament ON matches(tournament_id, round_number, match_order);
 CREATE INDEX IF NOT EXISTS idx_matches_schedule ON matches(scheduled_start);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_submission_per_side
+    ON score_submissions(match_id, submitted_side) WHERE is_active = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_open_appeal_per_match
+    ON appeals(match_id) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS idx_submissions_match ON score_submissions(match_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_appeals_match ON appeals(match_id, status);
 CREATE INDEX IF NOT EXISTS idx_audit_match ON audit_logs(match_id, created_at);
@@ -172,9 +176,11 @@ class Database:
         return conn
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         conn = self.connect()
         try:
+            # Acquire the SQLite write lock before reading the state used to authorize a change.
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
             conn.commit()
         except Exception:
@@ -184,5 +190,21 @@ class Database:
             conn.close()
 
     def init_schema(self) -> None:
-        with self.transaction() as conn:
-            conn.executescript(SCHEMA_SQL)
+        with closing(self.connect()) as conn, conn:
+            # executescript commits a pending transaction before running the script.
+            try:
+                conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL)
+            except sqlite3.IntegrityError as exc:
+                duplicates = conn.execute(
+                    """
+                    SELECT match_id, '重复有效比分' FROM score_submissions
+                    WHERE is_active = 1 GROUP BY match_id, submitted_side HAVING COUNT(*) > 1
+                    UNION
+                    SELECT match_id, '重复待审申诉' FROM appeals
+                    WHERE status = 'open' GROUP BY match_id HAVING COUNT(*) > 1
+                    """
+                ).fetchall()
+                if not duplicates:
+                    raise
+                issues = "、".join(f"场次 ID {mid} {reason}" for mid, reason in duplicates)
+                raise RuntimeError(f"请先备份并复核数据库 {self.db_path} 中的记录。{issues}。") from exc

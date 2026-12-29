@@ -6,6 +6,7 @@ from backend.database import Database
 from backend.domain.enums import MatchStatus, ResultType, TournamentStatus
 from backend.domain.rules import BadmintonScoreValidator, DomainError
 from backend.domain.state_machine import MatchStateMachine
+from backend.services.scheduling_service import SchedulingService
 from backend.services.tournament_service import TournamentService, log_audit
 
 
@@ -14,6 +15,8 @@ def advance_winner_to_next_match(
     match_row: sqlite3.Row,
     winner_team_id: int,
 ) -> None:
+    if winner_team_id is None or winner_team_id not in (match_row["side_a_team_id"], match_row["side_b_team_id"]):
+        raise DomainError("胜方必须是本场参赛队伍。", code="INVALID_WINNER")
     next_mid = match_row["next_match_id"]
     next_slot = match_row["next_slot"]
 
@@ -62,16 +65,19 @@ class MatchService:
         raise DomainError("比赛场次不存在。", status_code=404, code="NOT_FOUND")
 
     def start_match(self, match_id: int, actor_user: dict) -> dict:
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
-            if actor_user["role"] == "referee" and m["referee_id"] and m["referee_id"] != actor_user["id"]:
-                raise DomainError("该场次已指派给其他裁判，您无权开赛操作。", status_code=403, code="FORBIDDEN")
+            self._check_referee(m, actor_user)
             if actor_user["role"] not in ("organizer", "referee"):
                 raise DomainError("只有裁判或组织者可以将比赛标记为进行中。", status_code=403, code="FORBIDDEN")
             if not m["side_a_team_id"] or not m["side_b_team_id"]:
                 raise DomainError("双方参赛队伍尚未全部确定，暂时无法开赛。")
 
             MatchStateMachine.ensure_transition(m["status"], MatchStatus.IN_PROGRESS)
+            if m["scheduled_start"]:
+                SchedulingService.ensure_available(
+                    conn, m, m["court_id"], m["referee_id"], m["scheduled_start"], m["duration_minutes"]
+                )
             conn.execute(
                 "UPDATE matches SET status = ?, updated_at = datetime('now') WHERE id = ?",
                 (MatchStatus.IN_PROGRESS.value, match_id),
@@ -99,11 +105,10 @@ class MatchService:
         if actor_user["role"] != "athlete":
             raise DomainError("比分提报入口仅供本场参赛选手使用；裁判裁决请使用裁决入口。", status_code=403, code="FORBIDDEN")
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
             t = conn.execute("SELECT * FROM tournaments WHERE id = ?", (m["tournament_id"],)).fetchone()
             if m["status"] not in (
-                MatchStatus.SCHEDULED.value,
                 MatchStatus.IN_PROGRESS.value,
                 MatchStatus.PENDING_CONFIRMATION.value,
             ):
@@ -250,10 +255,9 @@ class MatchService:
         if not ruling_note.strip():
             raise DomainError("裁决比分争议必须填写核实与裁决说明。")
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
-            if actor_user["role"] == "referee" and m["referee_id"] and m["referee_id"] != actor_user["id"]:
-                raise DomainError("该场次已指派给其他裁判，请由当值裁判或组织者裁决。", status_code=403, code="FORBIDDEN")
+            self._check_referee(m, actor_user)
             if m["status"] != MatchStatus.DISPUTED.value:
                 raise DomainError("只有处于「争议中」的场次才能执行争议裁决。", code="INVALID_STATE")
 
@@ -291,7 +295,10 @@ class MatchService:
                 actor_user_id=actor_user["id"],
                 action_type="dispute_adjudicated",
                 summary=f"争议裁决完成（{m['match_code']}）：正式比分 {parsed.score_a}:{parsed.score_b}，说明：{ruling_note.strip()}",
-                detail={"score_a": parsed.score_a, "score_b": parsed.score_b, "winner_team_id": winner_id, "ruling_note": ruling_note.strip()},
+                detail={
+                    "score_a": parsed.score_a, "score_b": parsed.score_b, "game_scores": parsed.game_scores,
+                    "winner_team_id": winner_id, "ruling_note": ruling_note.strip(),
+                },
             )
         return self.get_match_detail(match_id)
 
@@ -306,7 +313,7 @@ class MatchService:
         if not reason.strip():
             raise DomainError("请填写弃权原因（如伤病退赛、迟到超限等）。")
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             m = self._load_match(conn, match_id)
             if m["status"] not in (
                 MatchStatus.SCHEDULED.value,
@@ -325,6 +332,7 @@ class MatchService:
                     raise DomainError("参赛选手只能为己方申报弃权，不能替对手弃权。", status_code=403, code="FORBIDDEN")
                 actual_forfeit_side = my_side
             elif actor_user["role"] in ("referee", "organizer"):
+                self._check_referee(m, actor_user)
                 if forfeiting_side not in ("side_a", "side_b"):
                     raise DomainError("裁判或组织者登记弃权时，必须明确指定弃权方（side_a 或 side_b）。")
                 actual_forfeit_side = forfeiting_side
@@ -333,22 +341,18 @@ class MatchService:
 
             winner_id = m["side_b_team_id"] if actual_forfeit_side == "side_a" else m["side_a_team_id"]
             forfeit_label = "甲方" if actual_forfeit_side == "side_a" else "乙方"
-            score_a = 0 if actual_forfeit_side == "side_a" else 21
-            score_b = 21 if actual_forfeit_side == "side_a" else 0
 
             MatchStateMachine.ensure_transition(m["status"], MatchStatus.COMPLETED)
             conn.execute(
                 """
                 UPDATE matches
-                SET status = ?, official_score_a = ?, official_score_b = ?,
+                SET status = ?, official_score_a = NULL, official_score_b = NULL,
                     official_game_scores = 'W/O', winner_team_id = ?,
                     result_type = ?, result_note = ?, updated_at = datetime('now')
                 WHERE id = ?
                 """,
                 (
                     MatchStatus.COMPLETED.value,
-                    score_a,
-                    score_b,
                     winner_id,
                     ResultType.FORFEIT.value,
                     f"{forfeit_label}弃权：{reason.strip()}",
@@ -366,6 +370,11 @@ class MatchService:
                 detail={"forfeiting_side": actual_forfeit_side, "winner_team_id": winner_id, "reason": reason.strip()},
             )
         return self.get_match_detail(match_id)
+
+    @staticmethod
+    def _check_referee(match: sqlite3.Row, user: dict) -> None:
+        if user["role"] == "referee" and match["referee_id"] not in (None, user["id"]):
+            raise DomainError("本场已指派其他裁判，请由当值裁判或组织者操作。", status_code=403, code="FORBIDDEN")
 
     @staticmethod
     def _load_match(conn: sqlite3.Connection, match_id: int) -> sqlite3.Row:

@@ -4,6 +4,7 @@ import sqlite3
 
 from backend.database import Database
 from backend.domain.enums import EntryMode, GenderRule, RegistrationStatus, TournamentStatus
+from backend.domain.registration_time import registration_closed
 from backend.domain.rules import AthleteProfile, DomainError, get_entry_rule
 from backend.services.tournament_service import log_audit
 
@@ -13,7 +14,7 @@ class RegistrationService:
         self.db = db
 
     def register_singles(self, tournament_id: int, athlete_user_id: int, team_name: str | None = None) -> dict:
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             t = self._require_open_tournament(conn, tournament_id, expected_mode=EntryMode.SINGLES)
             athlete = self._load_athlete(conn, athlete_user_id)
 
@@ -65,7 +66,7 @@ class RegistrationService:
         if not clean_name:
             raise DomainError("双打队伍名称不能为空。")
 
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             t = self._require_open_tournament(conn, tournament_id, expected_mode=EntryMode.DOUBLES)
             captain = self._load_athlete(conn, captain_user_id)
             partner = self._load_athlete(conn, partner_user_id)
@@ -116,7 +117,7 @@ class RegistrationService:
             return self._get_team(conn, team_id)
 
     def respond_partner_invite(self, team_id: int, actor_user_id: int, accept: bool) -> dict:
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             team = conn.execute("SELECT * FROM teams WHERE id = ?", (team_id,)).fetchone()
             if not team:
                 raise DomainError("队伍不存在。", status_code=404, code="NOT_FOUND")
@@ -130,8 +131,8 @@ class RegistrationService:
             if not member:
                 raise DomainError("只有被邀请的搭档本人可以确认或拒绝该组队邀请。", status_code=403, code="FORBIDDEN")
 
-            t = self._require_open_tournament(conn, team["tournament_id"], expected_mode=EntryMode.DOUBLES)
             if accept:
+                t = self._require_open_tournament(conn, team["tournament_id"], expected_mode=EntryMode.DOUBLES)
                 self._ensure_capacity(conn, team["tournament_id"], t["max_teams"], exclude_team_id=team_id)
                 conn.execute(
                     "UPDATE team_members SET confirmed = 1 WHERE team_id = ? AND user_id = ?",
@@ -158,12 +159,12 @@ class RegistrationService:
                 actor_user_id=actor_user_id,
                 action_type=action,
                 summary=summary,
-                detail={"team_id": team_id, "accept": accept},
+                detail={"team_id": team_id, "team_name": team["name"], "accept": accept},
             )
             return self._get_team(conn, team_id)
 
     def withdraw_team(self, team_id: int, actor_user: dict) -> dict:
-        with self.db.transaction() as conn:
+        with self.db.transaction(write=True) as conn:
             team = conn.execute("SELECT * FROM teams WHERE id = ?", (team_id,)).fetchone()
             if not team:
                 raise DomainError("队伍不存在。", status_code=404, code="NOT_FOUND")
@@ -177,6 +178,8 @@ class RegistrationService:
             ).fetchone()
             if actor_user["role"] != "organizer" and not is_member:
                 raise DomainError("只有本队成员或组织者可以撤回报名。", status_code=403, code="FORBIDDEN")
+            if team["status"] == RegistrationStatus.WITHDRAWN.value:
+                raise DomainError("该报名已撤回。", status_code=409, code="ALREADY_WITHDRAWN")
 
             conn.execute(
                 "UPDATE teams SET status = ? WHERE id = ?",
@@ -189,7 +192,7 @@ class RegistrationService:
                 actor_user_id=actor_user["id"],
                 action_type="team_withdrawn",
                 summary=f"队伍「{team['name']}」已撤回报名",
-                detail={"team_id": team_id},
+                detail={"team_id": team_id, "team_name": team["name"]},
             )
             return self._get_team(conn, team_id)
 
@@ -202,6 +205,8 @@ class RegistrationService:
             raise DomainError("赛事不存在。", status_code=404, code="NOT_FOUND")
         if t["status"] != TournamentStatus.REGISTRATION.value:
             raise DomainError("该赛事当前已停止报名。", code="REGISTRATION_CLOSED")
+        if registration_closed(t["registration_deadline"]):
+            raise DomainError("该赛事报名已截止。", code="REGISTRATION_CLOSED")
         if t["entry_mode"] != expected_mode.value:
             raise DomainError(
                 f"该项目为{'单打' if t['entry_mode'] == 'singles' else '双打'}项目，报名方式不匹配。",
@@ -269,11 +274,21 @@ class RegistrationService:
     @staticmethod
     def _ensure_unique_team_name(conn: sqlite3.Connection, tournament_id: int, name: str) -> None:
         existing = conn.execute(
-            "SELECT id FROM teams WHERE tournament_id = ? AND name = ?",
+            "SELECT id, status FROM teams WHERE tournament_id = ? AND name = ?",
             (tournament_id, name),
         ).fetchone()
-        if existing:
+        if not existing:
+            return
+        if existing["status"] != RegistrationStatus.WITHDRAWN.value:
             raise DomainError(f"本赛事已存在名为「{name}」的队伍，请换一个队名。", status_code=409, code="DUPLICATE_TEAM_NAME")
+
+        # 留存撤回记录及成员关系，原队名可用于新的报名。
+        archived_name = f"{name}（已撤回 #{existing['id']}）"
+        while conn.execute(
+            "SELECT 1 FROM teams WHERE tournament_id = ? AND name = ?", (tournament_id, archived_name)
+        ).fetchone():
+            archived_name += "*"
+        conn.execute("UPDATE teams SET name = ? WHERE id = ?", (archived_name, existing["id"]))
 
     @staticmethod
     def _get_team(conn: sqlite3.Connection, team_id: int) -> dict:

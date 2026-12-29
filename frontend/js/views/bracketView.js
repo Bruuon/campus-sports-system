@@ -68,7 +68,7 @@ export async function renderBracketView(root, ctx) {
           ? `
         <div class="bracket-toolbar">
           <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-            ${statusPill(detail.status)}
+            ${statusPill(detail.status === "registration" && detail.registration_closed ? "ready_for_draw" : detail.status)}
             <span class="meta-chip">${esc(ENTRY_MODE_LABEL[detail.entry_mode])}</span>
             <span class="meta-chip">${esc(SCORING_LABEL[detail.scoring_format])}</span>
             <span class="muted" style="font-size:12.5px;">争议未裁决前，下一轮对应席位保持「待定」</span>

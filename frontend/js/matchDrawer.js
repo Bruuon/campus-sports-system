@@ -1,4 +1,5 @@
 import { api, esc, statusPill, RESULT_TYPE_LABEL, SCORING_LABEL } from "./api.js";
+import { gameScores, officialScore, readScore, scoreFields } from "./scores.js";
 
 export async function renderMatchDrawer(drawerEl, matchId, ctx) {
   drawerEl.innerHTML = `<p class="muted">正在加载场次详情…</p>`;
@@ -7,8 +8,9 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
 
   const teamA = m.side_a_team;
   const teamB = m.side_b_team;
-  const membersA = teamA ? teamA.members.map((x) => x.display_name).join(" / ") : "待上一轮决出";
-  const membersB = teamB ? teamB.members.map((x) => x.display_name).join(" / ") : "待上一轮决出";
+  const missingSide = m.result_type === "bye" ? "轮空" : "待上一轮决出";
+  const membersA = teamA ? teamA.members.map((x) => x.display_name).join(" / ") : missingSide;
+  const membersB = teamB ? teamB.members.map((x) => x.display_name).join(" / ") : missingSide;
 
   const isOrganizer = user?.role === "organizer";
   const isReferee = user?.role === "referee" && (!m.referee_id || m.referee_id === user.id);
@@ -31,19 +33,14 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
   const canSubmitScore =
     mySide &&
     !mySub &&
-    ["scheduled", "in_progress", "pending_confirmation"].includes(m.status);
+    ["in_progress", "pending_confirmation"].includes(m.status);
   const canAdjudicate = (isOrganizer || isReferee) && m.status === "disputed";
   const canForfeit =
     ["scheduled", "in_progress", "pending_confirmation"].includes(m.status) &&
     teamA &&
     teamB &&
     (mySide || isOrganizer || isReferee);
-  const canAppeal = mySide && m.status === "completed";
-
-  const scoreText =
-    m.official_score_a !== null && m.official_score_a !== undefined
-      ? `${m.official_score_a} : ${m.official_score_b}`
-      : "VS";
+  const canAppeal = mySide && m.status === "completed" && m.result_type !== "bye" && teamA && teamB;
 
   drawerEl.innerHTML = `
     <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">
@@ -62,16 +59,16 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
     <div class="scoreboard-vs">
       <div class="scoreboard-side">
         <span class="side-tag">甲方 (SIDE A)</span>
-        <span class="team-name">${esc(teamA ? teamA.name : "待定")}</span>
+        <span class="team-name">${esc(teamA ? teamA.name : "—")}</span>
         <span class="team-members">${esc(membersA)}</span>
       </div>
       <div class="scoreboard-center">
-        <div class="scoreboard-big tabular">${scoreText}</div>
-        ${m.official_game_scores ? `<div style="font-size:11.5px; opacity:.78;" class="tabular">${esc(m.official_game_scores)}</div>` : ""}
+        <div class="scoreboard-big tabular">${esc(officialScore(m))}</div>
+        ${gameScores(m, m.official_game_scores)}
       </div>
       <div class="scoreboard-side right">
         <span class="side-tag">乙方 (SIDE B)</span>
-        <span class="team-name">${esc(teamB ? teamB.name : "待定")}</span>
+        <span class="team-name">${esc(teamB ? teamB.name : "—")}</span>
         <span class="team-members">${esc(membersB)}</span>
       </div>
     </div>
@@ -94,6 +91,7 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
           ${
             subA
               ? `<strong class="tabular" style="font-size:18px;">${subA.score_a} : ${subA.score_b}</strong>
+                 ${gameScores(m, subA.game_scores)}
                  <div style="font-size:12px;">主张胜方：${esc(subA.claimed_winner_name)}</div>
                  <div class="muted" style="font-size:11.5px;">${esc(subA.submitted_by_name)} · ${esc(subA.note || "无备注")}</div>`
               : `<div class="muted">尚未提报</div>`
@@ -104,6 +102,7 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
           ${
             subB
               ? `<strong class="tabular" style="font-size:18px;">${subB.score_a} : ${subB.score_b}</strong>
+                 ${gameScores(m, subB.game_scores)}
                  <div style="font-size:12px;">主张胜方：${esc(subB.claimed_winner_name)}</div>
                  <div class="muted" style="font-size:11.5px;">${esc(subB.submitted_by_name)} · ${esc(subB.note || "无备注")}</div>`
               : `<div class="muted">等待提报确认</div>`
@@ -133,39 +132,19 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
           您代表 <strong>${mySide === "side_a" ? "甲方（" + esc(teamA.name) + "）" : "乙方（" + esc(teamB.name) + "）"}</strong>。
           ${
             otherSub
-              ? `对方已提交 <strong>${otherSub.score_a} : ${otherSub.score_b}</strong>（主张 ${esc(otherSub.claimed_winner_name)} 胜）。若一致将立即确认晋级；若填写不同比分将保留双份记录并进入「争议中」交裁判核实。`
+              ? `对方已提交 <strong>${otherSub.score_a} : ${otherSub.score_b}</strong>（主张 ${esc(otherSub.claimed_winner_name)} 胜）。请核对${isBestOf3 ? "每一局的" : ""}比分。双方记录一致时自动确认晋级，有分歧时交裁判核实。`
               : "提交后将进入「待确认」状态，等待对手核对；在确认前下一轮席位保持「待定」。"
           }
         </p>
 
         ${
-          otherSub
-            ? `<button class="btn btn-primary btn-sm" id="drawer-agree-score-btn" type="button" style="margin-bottom:12px;">认同对方比分（${otherSub.score_a}:${otherSub.score_b}）并确认晋级</button>`
+          otherSub && (!isBestOf3 || otherSub.game_scores)
+            ? `<button class="btn btn-primary btn-sm" id="drawer-agree-score-btn" type="button" style="margin-bottom:12px;">确认对方比分（${isBestOf3 ? esc(otherSub.game_scores) : `${otherSub.score_a}:${otherSub.score_b}`}）</button>`
             : ""
         }
 
         <form id="drawer-score-form">
-          ${
-            isBestOf3
-              ? `
-            <label class="field">
-              <span>三局两胜每局比分（甲-乙，逗号分隔）</span>
-              <input name="game_scores" required placeholder="例如：21-18, 19-21, 21-16" />
-            </label>
-          `
-              : `
-            <div class="form-grid-2">
-              <label class="field">
-                <span>甲方（${esc(teamA.name)}）得分</span>
-                <input type="number" name="score_a" min="0" max="30" required placeholder="如 21" />
-              </label>
-              <label class="field">
-                <span>乙方（${esc(teamB.name)}）得分</span>
-                <input type="number" name="score_b" min="0" max="30" required placeholder="如 19" />
-              </label>
-            </div>
-          `
-          }
+          <div class="form-grid-2">${scoreFields(m)}</div>
           <label class="field">
             <span>备注（可选）</span>
             <input name="note" placeholder="如：末局 21:19 完赛" />
@@ -183,27 +162,7 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
       <div class="card" style="border-color:var(--danger); background:#fff8f7;">
         <h3 class="card-title" style="color:var(--danger); margin-bottom:8px;">裁判 / 组织者争议裁决</h3>
         <form id="drawer-adjudicate-form">
-          ${
-            isBestOf3
-              ? `
-            <label class="field">
-              <span>核定每局比分（甲-乙）</span>
-              <input name="game_scores" required placeholder="21-18, 21-16" />
-            </label>
-          `
-              : `
-            <div class="form-grid-2">
-              <label class="field">
-                <span>甲方（${esc(teamA.name)}）核定得分</span>
-                <input type="number" name="score_a" min="0" max="30" required />
-              </label>
-              <label class="field">
-                <span>乙方（${esc(teamB.name)}）核定得分</span>
-                <input type="number" name="score_b" min="0" max="30" required />
-              </label>
-            </div>
-          `
-          }
+          <div class="form-grid-2">${scoreFields(m)}</div>
           <label class="field">
             <span>核实与裁决依据（必填）</span>
             <input name="ruling_note" required placeholder="例如：查验司线与现场裁判记录，确认甲方 21:19 胜" />
@@ -252,7 +211,7 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
         <summary style="cursor:pointer; font-weight:600; color:var(--danger); font-size:13px;">对已公布成绩有异议？发起赛后申诉</summary>
         <form id="drawer-appeal-form" class="card" style="margin-top:8px;">
           <p class="muted" style="font-size:12.5px; margin-top:0;">
-            系统将自动检查下一轮是否已经开赛：若尚未开赛，可由裁判/组织者复核更正晋级名单；若已开赛，将自动升级由组织者专项裁决并保留修改记录。
+            裁判或组织者可复核成绩。下一轮开赛后，由组织者专项裁决。
           </p>
           <label class="field">
             <span>申诉理由与证据说明</span>
@@ -290,7 +249,9 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
     }
 
     ${
-      !canStart && !canSubmitScore && !canAdjudicate && !canAppeal && m.status !== "completed"
+      mySide && m.status === "scheduled"
+        ? `<div class="alert alert-info" style="margin-top:14px;">裁判或组织者宣布开赛后，双方可提交比分。</div>`
+        : !canStart && !canSubmitScore && !canAdjudicate && !canAppeal && m.status !== "completed"
         ? `
       <div class="alert alert-info" style="margin-top:14px;">
         提示：如需操作本场次，可在右上角切换为<strong>本场参赛选手</strong>（提报比分）、<strong>当值裁判 ${esc(m.referee_name || "")}</strong>（开赛/裁决争议）或<strong>组织者</strong>。
@@ -321,9 +282,9 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
   drawerEl.querySelector("#drawer-agree-score-btn")?.addEventListener("click", async () => {
     try {
       await api.post(`/api/matches/${matchId}/scores`, {
-        score_a: otherSub.score_a,
-        score_b: otherSub.score_b,
-        game_scores: otherSub.game_scores || "",
+        ...(isBestOf3
+          ? { game_scores: otherSub.game_scores }
+          : { score_a: otherSub.score_a, score_b: otherSub.score_b }),
         note: "核对一致，确认对方提报比分",
       });
       ctx.toast("双方比分一致，成绩已正式确认并自动晋级！");
@@ -337,9 +298,7 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
   drawerEl.querySelector("#drawer-score-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    const payload = isBestOf3
-      ? { game_scores: fd.get("game_scores"), note: fd.get("note") || "" }
-      : { score_a: Number(fd.get("score_a")), score_b: Number(fd.get("score_b")), note: fd.get("note") || "" };
+    const payload = { ...readScore(fd), note: fd.get("note") };
     try {
       const updated = await api.post(`/api/matches/${matchId}/scores`, payload);
       if (updated.status === "disputed") {
@@ -359,9 +318,7 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
   drawerEl.querySelector("#drawer-adjudicate-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    const payload = isBestOf3
-      ? { game_scores: fd.get("game_scores"), ruling_note: fd.get("ruling_note") }
-      : { score_a: Number(fd.get("score_a")), score_b: Number(fd.get("score_b")), ruling_note: fd.get("ruling_note") };
+    const payload = { ...readScore(fd), ruling_note: fd.get("ruling_note") };
     try {
       await api.post(`/api/matches/${matchId}/adjudicate`, payload);
       ctx.toast("争议裁决生效，胜方已晋级下一轮！");
@@ -396,7 +353,7 @@ export async function renderMatchDrawer(drawerEl, matchId, ctx) {
       ctx.toast(
         res.next_round_started
           ? "申诉已提交：检测到下一轮已开赛，已升级交由组织者专项裁决！"
-          : "申诉已提交：下一轮尚未开赛，已进入复核流程。"
+          : "申诉已提交，等待裁判或组织者复核。"
       );
       await renderMatchDrawer(drawerEl, matchId, ctx);
       ctx.rerender();

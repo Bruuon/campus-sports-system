@@ -15,11 +15,11 @@ export async function renderScheduling(root, ctx) {
       <div class="alert alert-danger">
         <strong>发现 ${activeConflicts.length} 处时间排班冲突：</strong>
         <ul style="margin:6px 0 0; padding-left:18px;">
-          ${activeConflicts.map((c) => `<li>${esc(c.message)}</li>`).join("")}
+          ${activeConflicts.map((c) => `<li>${esc(c.tournament_name)} ${esc(c.match_code)} · ${esc(c.message)}</li>`).join("")}
         </ul>
       </div>
     `
-    : `<div class="alert alert-success">当前所有已排期场次均无场地、裁判或选手时间冲突。保存排班前系统会自动检测全库冲突。</div>`;
+    : `<div class="alert alert-success">当前所有已排期场次均符合轮次顺序及场地、裁判、选手时间要求。保存排班前系统会自动检测全库冲突。</div>`;
 
   const rowsHtml = matches.length
     ? matches
@@ -95,7 +95,7 @@ export async function renderScheduling(root, ctx) {
           <div class="form-grid-2">
             <label class="field">
               <span>开赛时间（YYYY-MM-DD HH:MM）</span>
-              <input name="scheduled_start" value="${esc(activeMatch.scheduled_start || "2026-04-20 15:40")}" required ${!isOrganizer ? "disabled" : ""} />
+              <input name="scheduled_start" value="${esc(activeMatch.scheduled_start || "")}" required ${!isOrganizer ? "disabled" : ""} />
             </label>
             <label class="field">
               <span>预计时长（分钟）</span>
@@ -130,7 +130,7 @@ export async function renderScheduling(root, ctx) {
       <div class="page-header">
         <div>
           <h1>场地与裁判排班中心</h1>
-          <p>统一管理全部赛事的场地、裁判与时间窗，实时检测场地冲突、裁判冲突与选手跨场时间冲突。</p>
+          <p>统一管理全部赛事的场地、裁判与时间窗，检查前后轮时间顺序和场地、裁判、选手的时间冲突。</p>
         </div>
       </div>
 
@@ -191,7 +191,7 @@ export async function renderScheduling(root, ctx) {
     const box = root.querySelector("#schedule-check-result");
     if (!box) return;
     if (!conflicts.length) {
-      box.innerHTML = `<div class="alert alert-success">冲突检测通过：场地、裁判及参赛选手在该时段均无冲突，可放心保存。</div>`;
+      box.innerHTML = `<div class="alert alert-success">冲突检测通过：轮次、场地、裁判及参赛选手的时间安排均符合要求。</div>`;
     } else {
       box.innerHTML = `
         <div class="alert alert-danger">
