@@ -16,6 +16,7 @@ export async function renderHome(root, ctx) {
 
   const tournamentCards = tournaments
     .map((t) => {
+      const awaitingDraw = t.status === "registration" && t.registration_closed;
       const pct =
         t.status === "registration"
           ? Math.round((t.confirmed_teams_count / t.max_teams) * 100)
@@ -24,7 +25,7 @@ export async function renderHome(root, ctx) {
           : 0;
       const progressText =
         t.status === "registration"
-          ? `已确认报名 ${t.confirmed_teams_count} / ${t.max_teams} 席${t.pending_teams_count ? `（${t.pending_teams_count} 队待搭档确认）` : ""}`
+          ? `已确认报名 ${t.confirmed_teams_count} / ${t.max_teams} 席${!awaitingDraw && t.pending_teams_count ? `（${t.pending_teams_count} 队待搭档确认）` : ""}`
           : `赛程进度 ${t.completed_matches} / ${t.total_matches} 场${t.disputed_matches ? ` · ${t.disputed_matches} 场争议待裁` : ""}`;
 
       return `
@@ -32,7 +33,7 @@ export async function renderHome(root, ctx) {
           <div>
             <div class="card-header" style="margin-bottom:8px;">
               <h3 class="card-title">${esc(t.name)}</h3>
-              ${statusPill(t.status)}
+              ${statusPill(awaitingDraw ? "ready_for_draw" : t.status)}
             </div>
             <div class="tournament-meta">
               <span class="meta-chip">${esc(t.sport)}</span>
@@ -51,7 +52,7 @@ export async function renderHome(root, ctx) {
             <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
             <div style="display:flex; gap:8px; margin-top:14px;">
               ${
-                t.status === "registration"
+                !t.registration_closed
                   ? `<button class="btn btn-primary btn-sm" data-goto-tournament="${t.id}" data-view="tournaments">前往报名 / 组队</button>`
                   : `<button class="btn btn-dark btn-sm" data-goto-tournament="${t.id}" data-view="bracket">查看对阵图</button>`
               }
