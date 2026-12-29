@@ -79,47 +79,38 @@ class BadmintonScoreValidator:
             return ParsedScore(score_a=score_a, score_b=score_b, game_scores=canonical, winner_side=winner_side)
 
         # BEST_OF_3_21
-        if raw_games:
-            parts = [p.strip() for p in raw_games.replace("，", ",").replace(";", ",").split(",") if p.strip()]
-            if len(parts) not in (2, 3):
-                raise DomainError("三局两胜制需填写 2 局或 3 局的每局比分，例如：21-18, 19-21, 21-16。")
-            wins_a = 0
-            wins_b = 0
-            normalized_parts: list[str] = []
-            for idx, part in enumerate(parts):
-                sep = "-" if "-" in part else ":"
-                if sep not in part:
-                    raise DomainError(f"第 {idx + 1} 局比分格式无效：{part}，请使用如 21-18 的格式。")
-                left, right = part.split(sep, 1)
-                try:
-                    ga, gb = int(left.strip()), int(right.strip())
-                except ValueError as exc:
-                    raise DomainError(f"第 {idx + 1} 局比分必须为整数。") from exc
-                g_win = cls.validate_single_game(ga, gb)
-                if g_win == "side_a":
-                    wins_a += 1
-                else:
-                    wins_b += 1
-                normalized_parts.append(f"{ga}-{gb}")
-                if idx == 1 and (wins_a == 2 or wins_b == 2) and len(parts) == 3:
-                    raise DomainError("前两局已分出 2:0 胜负，不应再出现第三局。")
-            if max(wins_a, wins_b) != 2:
-                raise DomainError("三局两胜制必须有一方先胜 2 局。")
-            winner_side = "side_a" if wins_a > wins_b else "side_b"
-            return ParsedScore(
-                score_a=wins_a,
-                score_b=wins_b,
-                game_scores=", ".join(normalized_parts),
-                winner_side=winner_side,
-            )
-
-        # Fallback if caller provided sets won directly (e.g., 2:0 or 2:1)
-        if score_a is None or score_b is None:
-            raise DomainError("请填写每局比分（如 21-18, 21-16）或总局分（如 2:1）。")
-        if not ((score_a == 2 and score_b in (0, 1)) or (score_b == 2 and score_a in (0, 1))):
-            raise DomainError("三局两胜制的总局分只能为 2:0、2:1、0:2 或 1:2。")
-        winner_side = "side_a" if score_a > score_b else "side_b"
-        return ParsedScore(score_a=score_a, score_b=score_b, game_scores="", winner_side=winner_side)
+        parts = [p.strip() for p in raw_games.replace("，", ",").replace(";", ",").split(",") if p.strip()]
+        if len(parts) not in (2, 3):
+            raise DomainError("三局两胜制需填写 2 局或 3 局的每局比分，例如：21-18, 19-21, 21-16。")
+        wins_a = 0
+        wins_b = 0
+        normalized_parts: list[str] = []
+        for idx, part in enumerate(parts):
+            sep = "-" if "-" in part else ":"
+            if sep not in part:
+                raise DomainError(f"第 {idx + 1} 局比分格式无效：{part}，请使用如 21-18 的格式。")
+            left, right = part.split(sep, 1)
+            try:
+                ga, gb = int(left.strip()), int(right.strip())
+            except ValueError as exc:
+                raise DomainError(f"第 {idx + 1} 局比分必须为整数。") from exc
+            g_win = cls.validate_single_game(ga, gb)
+            if g_win == "side_a":
+                wins_a += 1
+            else:
+                wins_b += 1
+            normalized_parts.append(f"{ga}-{gb}")
+            if idx == 1 and (wins_a == 2 or wins_b == 2) and len(parts) == 3:
+                raise DomainError("前两局已分出 2:0 胜负，不应再出现第三局。")
+        if max(wins_a, wins_b) != 2:
+            raise DomainError("三局两胜制必须有一方先胜 2 局。")
+        winner_side = "side_a" if wins_a > wins_b else "side_b"
+        return ParsedScore(
+            score_a=wins_a,
+            score_b=wins_b,
+            game_scores=", ".join(normalized_parts),
+            winner_side=winner_side,
+        )
 
 
 class EntryRuleStrategy(ABC):

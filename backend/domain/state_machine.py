@@ -8,10 +8,9 @@ class MatchStateMachine:
     """Explicit state machine governing the lifecycle of a single Match object."""
 
     ALLOWED_TRANSITIONS: dict[MatchStatus, set[MatchStatus]] = {
-        MatchStatus.PENDING_PLAYERS: {MatchStatus.SCHEDULED, MatchStatus.COMPLETED},
+        MatchStatus.PENDING_PLAYERS: {MatchStatus.SCHEDULED},
         MatchStatus.SCHEDULED: {
             MatchStatus.IN_PROGRESS,
-            MatchStatus.PENDING_CONFIRMATION,
             MatchStatus.COMPLETED,  # walkover / forfeit before start
         },
         MatchStatus.IN_PROGRESS: {

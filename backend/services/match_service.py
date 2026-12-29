@@ -14,6 +14,8 @@ def advance_winner_to_next_match(
     match_row: sqlite3.Row,
     winner_team_id: int,
 ) -> None:
+    if winner_team_id is None or winner_team_id not in (match_row["side_a_team_id"], match_row["side_b_team_id"]):
+        raise DomainError("胜方必须是本场参赛队伍。", code="INVALID_WINNER")
     next_mid = match_row["next_match_id"]
     next_slot = match_row["next_slot"]
 
@@ -103,7 +105,6 @@ class MatchService:
             m = self._load_match(conn, match_id)
             t = conn.execute("SELECT * FROM tournaments WHERE id = ?", (m["tournament_id"],)).fetchone()
             if m["status"] not in (
-                MatchStatus.SCHEDULED.value,
                 MatchStatus.IN_PROGRESS.value,
                 MatchStatus.PENDING_CONFIRMATION.value,
             ):
@@ -291,7 +292,10 @@ class MatchService:
                 actor_user_id=actor_user["id"],
                 action_type="dispute_adjudicated",
                 summary=f"争议裁决完成（{m['match_code']}）：正式比分 {parsed.score_a}:{parsed.score_b}，说明：{ruling_note.strip()}",
-                detail={"score_a": parsed.score_a, "score_b": parsed.score_b, "winner_team_id": winner_id, "ruling_note": ruling_note.strip()},
+                detail={
+                    "score_a": parsed.score_a, "score_b": parsed.score_b, "game_scores": parsed.game_scores,
+                    "winner_team_id": winner_id, "ruling_note": ruling_note.strip(),
+                },
             )
         return self.get_match_detail(match_id)
 
@@ -333,22 +337,18 @@ class MatchService:
 
             winner_id = m["side_b_team_id"] if actual_forfeit_side == "side_a" else m["side_a_team_id"]
             forfeit_label = "甲方" if actual_forfeit_side == "side_a" else "乙方"
-            score_a = 0 if actual_forfeit_side == "side_a" else 21
-            score_b = 21 if actual_forfeit_side == "side_a" else 0
 
             MatchStateMachine.ensure_transition(m["status"], MatchStatus.COMPLETED)
             conn.execute(
                 """
                 UPDATE matches
-                SET status = ?, official_score_a = ?, official_score_b = ?,
+                SET status = ?, official_score_a = NULL, official_score_b = NULL,
                     official_game_scores = 'W/O', winner_team_id = ?,
                     result_type = ?, result_note = ?, updated_at = datetime('now')
                 WHERE id = ?
                 """,
                 (
                     MatchStatus.COMPLETED.value,
-                    score_a,
-                    score_b,
                     winner_id,
                     ResultType.FORFEIT.value,
                     f"{forfeit_label}弃权：{reason.strip()}",
