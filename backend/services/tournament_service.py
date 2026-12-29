@@ -14,6 +14,7 @@ from backend.domain.enums import (
     ScoringFormat,
     TournamentStatus,
 )
+from backend.domain.registration_time import default_deadline, normalize_deadline, registration_closed
 from backend.domain.rules import DomainError
 from backend.domain.strategies import FORMAT_REGISTRY, get_format_strategy
 
@@ -71,7 +72,7 @@ class TournamentService:
         max_teams: int = 8,
         gender_rule: str = "any",
         allowed_colleges: list[str] | None = None,
-        registration_deadline: str = "2026-05-20 18:00",
+        registration_deadline: str | None = None,
         description: str = "",
     ) -> dict:
         if not name.strip():
@@ -92,6 +93,7 @@ class TournamentService:
         if max_teams not in (4, 8, 16):
             raise DomainError("签位上限目前支持 4、8 或 16。")
 
+        deadline = default_deadline() if registration_deadline is None else normalize_deadline(registration_deadline)
         colleges_csv = ",".join(c.strip() for c in (allowed_colleges or []) if c.strip())
         with self.db.transaction(write=True) as conn:
             cur = conn.execute(
@@ -111,7 +113,7 @@ class TournamentService:
                     max_teams,
                     g_rule.value,
                     colleges_csv,
-                    registration_deadline.strip(),
+                    deadline,
                     TournamentStatus.REGISTRATION.value,
                     description.strip(),
                     organizer_id,
@@ -216,6 +218,7 @@ class TournamentService:
                 "gender_rule": t_row["gender_rule"],
                 "allowed_colleges": [c for c in t_row["allowed_colleges"].split(",") if c.strip()],
                 "registration_deadline": t_row["registration_deadline"],
+                "registration_closed": t_row["status"] != "registration" or registration_closed(t_row["registration_deadline"]),
                 "status": t_row["status"],
                 "description": t_row["description"],
                 "organizer_id": t_row["organizer_id"],
@@ -253,6 +256,10 @@ class TournamentService:
 
             strategy = get_format_strategy(t_row["format_type"])
             plans = strategy.generate_matches(team_ids, t_row["max_teams"], random_seed=random_seed)
+            expired_invites = conn.execute(
+                "UPDATE teams SET status = 'withdrawn' WHERE tournament_id = ? AND status = 'pending_partner'",
+                (tournament_id,),
+            ).rowcount
 
             # Insert all matches first (reverse round order so next_match_id is already created!)
             plans_by_round_desc = sorted(plans, key=lambda p: (-p.round_number, p.match_order))
@@ -344,8 +351,14 @@ class TournamentService:
                 match_id=None,
                 actor_user_id=actor_user_id,
                 action_type="draw_generated",
-                summary=f"完成抽签并生成 {len(plans)} 场对阵（{len(team_ids)} 支已确认队伍）",
-                detail={"team_count": len(team_ids), "match_count": len(plans), "random_seed": random_seed},
+                summary=(
+                    f"完成抽签并生成 {len(plans)} 场对阵（{len(team_ids)} 支已确认队伍）"
+                    + (f"，关闭 {expired_invites} 条未确认邀请" if expired_invites else "")
+                ),
+                detail={
+                    "team_count": len(team_ids), "match_count": len(plans),
+                    "random_seed": random_seed, "expired_invites": expired_invites,
+                },
             )
 
         return self.get_tournament_detail(tournament_id)
@@ -398,7 +411,7 @@ class TournamentService:
             "stats": {
                 "total_tournaments": len(tournaments),
                 "active_tournaments": sum(1 for t in tournaments if t["status"] == "in_progress"),
-                "registration_tournaments": sum(1 for t in tournaments if t["status"] == "registration"),
+                "registration_tournaments": sum(1 for t in tournaments if not t["registration_closed"]),
                 "total_matches": totals["total_matches"] or 0,
                 "completed_matches": totals["completed_matches"] or 0,
                 "disputed_matches": totals["disputed_matches"] or 0,
@@ -424,6 +437,7 @@ class TournamentService:
             "gender_rule": row["gender_rule"],
             "allowed_colleges": [c for c in row["allowed_colleges"].split(",") if c.strip()],
             "registration_deadline": row["registration_deadline"],
+            "registration_closed": row["status"] != "registration" or registration_closed(row["registration_deadline"]),
             "status": row["status"],
             "description": row["description"],
             "organizer_id": row["organizer_id"],

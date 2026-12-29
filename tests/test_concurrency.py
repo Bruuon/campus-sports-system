@@ -7,6 +7,7 @@ from backend.database import Database
 from backend.domain.rules import DomainError
 from backend.seed import seed_demo_data
 from backend.services.match_service import MatchService
+from backend.services.registration_service import RegistrationService
 from backend.services.tournament_service import TournamentService
 
 
@@ -56,3 +57,16 @@ def test_doubles_teammates_can_submit_only_once(db):
         assert result["status"] == "disputed"
         assert result["winner_team_id"] is None and semi["side_a_team_id"] is None
         assert semi["status"] == "pending_players"
+
+
+def test_last_registration_slot_has_one_owner(db):
+    entries = RegistrationService(db)
+    tournaments = TournamentService(db)
+    with db.transaction() as conn:
+        users = dict(conn.execute("SELECT username, id FROM users"))
+    event = tournaments.create_tournament(users["org001"], name="单打测试", entry_mode="singles", max_teams=4)
+    for name in ("stu01", "stu02", "stu03"):
+        entries.register_singles(event["id"], users[name])
+    candidates = [users["stu04"], users["stu05"]]
+    assert race(lambda i: entries.register_singles(event["id"], candidates[i])) == "TOURNAMENT_FULL"
+    assert tournaments.get_tournament_detail(event["id"])["confirmed_teams_count"] == 4
