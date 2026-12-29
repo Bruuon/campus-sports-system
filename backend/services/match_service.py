@@ -6,6 +6,7 @@ from backend.database import Database
 from backend.domain.enums import MatchStatus, ResultType, TournamentStatus
 from backend.domain.rules import BadmintonScoreValidator, DomainError
 from backend.domain.state_machine import MatchStateMachine
+from backend.services.scheduling_service import SchedulingService
 from backend.services.tournament_service import TournamentService, log_audit
 
 
@@ -74,6 +75,10 @@ class MatchService:
                 raise DomainError("双方参赛队伍尚未全部确定，暂时无法开赛。")
 
             MatchStateMachine.ensure_transition(m["status"], MatchStatus.IN_PROGRESS)
+            if m["scheduled_start"]:
+                SchedulingService.ensure_available(
+                    conn, m, m["court_id"], m["referee_id"], m["scheduled_start"], m["duration_minutes"]
+                )
             conn.execute(
                 "UPDATE matches SET status = ?, updated_at = datetime('now') WHERE id = ?",
                 (MatchStatus.IN_PROGRESS.value, match_id),

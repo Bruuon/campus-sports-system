@@ -9,6 +9,7 @@ from backend.seed import seed_demo_data
 from backend.services.appeal_service import AppealService
 from backend.services.match_service import MatchService
 from backend.services.registration_service import RegistrationService
+from backend.services.scheduling_service import SchedulingService
 from backend.services.tournament_service import TournamentService
 
 
@@ -83,3 +84,16 @@ def test_same_match_has_one_open_appeal(db):
 
     assert race(submit) == "DUPLICATE_APPEAL"
     assert len(appeals.list_disputes_and_appeals()["appeals"]) == 1
+
+
+def test_only_one_match_can_reserve_same_court_and_referee(db):
+    schedule = SchedulingService(db)
+    games = {m["match_code"]: m for m in schedule.list_schedule_board()["matches"]}
+    slot = dict(court_id=games["SF1"]["court_id"], referee_id=games["SF1"]["referee_id"],
+                scheduled_start="2026-04-20 15:45", duration_minutes=40)
+
+    def reserve(i):
+        schedule.assign_schedule(games[("SF1", "SF2")[i]]["id"], 1, **slot)
+
+    assert race(reserve) == "SCHEDULE_CONFLICT"
+    assert not schedule.list_schedule_board()["active_conflicts"]
